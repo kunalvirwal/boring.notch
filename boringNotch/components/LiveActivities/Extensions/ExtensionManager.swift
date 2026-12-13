@@ -236,7 +236,7 @@ final class ExtensionManager: ObservableObject {
         guard !ExtensionTrustStore.isApproved(publisher, for: manifest.id) else { return true }
         let alert = NSAlert()
         alert.messageText = "Install \(manifest.name)?"
-        alert.informativeText = "Publisher: \(publisher.name) (\(publisher.teamID)). Extensions run inside Boring Notch and share its access. Only install extensions from developers you trust."
+        alert.informativeText = "\(publisher.reviewIdentity) Extensions run inside Boring Notch and share its access. Only install extensions from developers you trust."
         alert.addButton(withTitle: "Install")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn

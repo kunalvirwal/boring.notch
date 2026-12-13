@@ -137,8 +137,25 @@ enum ExtensionPackage {
         #endif
         guard SecRequirementCreateWithString(publisherRequirement as CFString, [], &requirement) == errSecSuccess,
               let requirement else { throw ExtensionError.untrustedSignature }
-        guard SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
-        else { throw ExtensionError.untrustedSignature }
+        guard SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else {
+            #if BN_LOCAL_ADHOC_EXTENSIONS
+            // Personal builds only: never turn a failed certificate signature into
+            // a local identity. Require an intact, explicitly ad-hoc signature.
+            guard SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
+                throw ExtensionError.untrustedSignature
+            }
+            let values = try signingInformation(code)
+            guard let signatureFlags = values[kSecCodeInfoFlags as String] as? NSNumber,
+                  signatureFlags.uint32Value & SecCodeSignatureFlags.adhoc.rawValue != 0,
+                  let codeHash = values[kSecCodeInfoUnique as String] as? Data, !codeHash.isEmpty else {
+                throw ExtensionError.untrustedSignature
+            }
+            return ExtensionPublisher(teamID: "", name: "Local ad-hoc build (unverified publisher)",
+                                      isDevelopment: false, codeHash: codeHash, isLocalAdHoc: true)
+            #else
+            throw ExtensionError.untrustedSignature
+            #endif
+        }
         let values = try signingInformation(code)
         guard let team = values[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty else {
             throw ExtensionError.untrustedSignature
@@ -162,15 +179,35 @@ struct ExtensionPublisher: Equatable, Sendable {
     let name: String
     let isDevelopment: Bool
     var codeHash: Data? = nil
+    var isLocalAdHoc = false
+
+    var reviewIdentity: String {
+        if isLocalAdHoc {
+            return "Local ad-hoc build — no verified publisher or notarization. Approval applies only to this extension ID and code hash: \(codeHash?.map { String(format: "%02x", $0) }.joined() ?? "unavailable")"
+        }
+        return "Publisher: \(name) (\(teamID))."
+    }
 }
 
-/// Approval is for a specific extension ID and publisher, never payment status.
+/// Approval pins an extension ID to a publisher (or local code hash), never payment status.
 enum ExtensionTrustStore {
     private static let key = "approvedExtensionPublishers"
+    private static let localKey = "approvedLocalAdHocExtensionCodeHashes"
     static func isApproved(_ publisher: ExtensionPublisher, for id: String, defaults: UserDefaults = .standard) -> Bool {
-        publisher.isDevelopment || (defaults.dictionary(forKey: key) as? [String: String])?[id] == publisher.teamID
+        if publisher.isLocalAdHoc {
+            guard let hash = publisher.codeHash, !hash.isEmpty else { return false }
+            return (defaults.dictionary(forKey: localKey) as? [String: String])?[id] == hash.base64EncodedString()
+        }
+        return publisher.isDevelopment || (defaults.dictionary(forKey: key) as? [String: String])?[id] == publisher.teamID
     }
     static func approve(_ publisher: ExtensionPublisher, for id: String, defaults: UserDefaults = .standard) {
+        if publisher.isLocalAdHoc {
+            guard let hash = publisher.codeHash, !hash.isEmpty else { return }
+            var hashes = defaults.dictionary(forKey: localKey) as? [String: String] ?? [:]
+            hashes[id] = hash.base64EncodedString()
+            defaults.set(hashes, forKey: localKey)
+            return
+        }
         guard !publisher.isDevelopment else { return }
         var publishers = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         publishers[id] = publisher.teamID
@@ -180,5 +217,8 @@ enum ExtensionTrustStore {
         var publishers = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         publishers.removeValue(forKey: id)
         defaults.set(publishers, forKey: key)
+        var hashes = defaults.dictionary(forKey: localKey) as? [String: String] ?? [:]
+        hashes.removeValue(forKey: id)
+        defaults.set(hashes, forKey: localKey)
     }
 }

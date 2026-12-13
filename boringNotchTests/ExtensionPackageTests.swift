@@ -65,6 +65,103 @@ final class ExtensionPackageTests: XCTestCase {
         XCTAssertFalse(ExtensionTrustStore.isApproved(independent, for: "com.example.free", defaults: defaults))
     }
 
+    func testLocalApprovalIsExplicitAndPinsIDAndCodeHashSeparatelyFromPublisherTrust() throws {
+        let suite = "extension-local-trust-tests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = "com.example.local"
+        let local = ExtensionPublisher(teamID: "", name: "Local", isDevelopment: false,
+                                       codeHash: Data([1, 2, 3]), isLocalAdHoc: true)
+        let signed = ExtensionPublisher(teamID: "TEAM", name: "Developer", isDevelopment: false)
+        ExtensionTrustStore.approve(signed, for: id, defaults: defaults)
+        XCTAssertFalse(ExtensionTrustStore.isApproved(local, for: id, defaults: defaults))
+        ExtensionTrustStore.approve(local, for: id, defaults: defaults)
+        XCTAssertTrue(ExtensionTrustStore.isApproved(local, for: id, defaults: defaults))
+        XCTAssertFalse(ExtensionTrustStore.isApproved(local, for: "com.example.other", defaults: defaults))
+        var changed = local
+        changed.codeHash = Data([4, 5, 6])
+        XCTAssertFalse(ExtensionTrustStore.isApproved(changed, for: id, defaults: defaults))
+        for hash: Data? in [nil, Data()] {
+            changed.codeHash = hash
+            ExtensionTrustStore.approve(changed, for: id, defaults: defaults)
+            XCTAssertFalse(ExtensionTrustStore.isApproved(changed, for: id, defaults: defaults))
+        }
+        // Persisted independently, including across a fresh defaults instance.
+        let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertTrue(ExtensionTrustStore.isApproved(local, for: id, defaults: reopened))
+        XCTAssertTrue(ExtensionTrustStore.isApproved(signed, for: id, defaults: reopened))
+        ExtensionTrustStore.remove(id, defaults: defaults)
+        XCTAssertFalse(ExtensionTrustStore.isApproved(local, for: id, defaults: defaults))
+        XCTAssertFalse(ExtensionTrustStore.isApproved(signed, for: id, defaults: defaults))
+        XCTAssertTrue(local.reviewIdentity.contains("no verified publisher or notarization"))
+        XCTAssertTrue(local.reviewIdentity.contains("010203"))
+    }
+
+    @MainActor
+    func testAdHocSignaturePolicyAndTamperRejection() throws {
+        #if DEBUG
+        guard ProcessInfo.processInfo.environment["BN_ALLOW_DEVELOPMENT_EXTENSIONS"] != "1" else {
+            throw XCTSkip("This test exercises Release policy, not the Debug development override.")
+        }
+        #endif
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("Local.bnplugin")
+        for path in ["Contents/MacOS", "Contents/Resources"] {
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let manifest = ExtensionManifest(id: "com.example.local-" + UUID().uuidString.lowercased(),
+                                         name: "Local", version: "1", apiVersion: 1)
+        let info = ["CFBundleIdentifier": manifest.id, "CFBundleExecutable": "Local", "CFBundlePackageType": "BNDL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        let resource = bundle.appendingPathComponent("Contents/Resources/manifest.json")
+        try JSONEncoder().encode(manifest).write(to: resource)
+        let executable = bundle.appendingPathComponent("Contents/MacOS/Local")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
+        // Apple platform signing is not Developer ID notarized signing and must
+        // not be reclassified as local just because the normal requirement fails.
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: executable))
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", bundle.path]
+        try sign.run()
+        sign.waitUntilExit()
+        XCTAssertEqual(sign.terminationStatus, 0)
+        #if BN_LOCAL_ADHOC_EXTENSIONS
+        let publisher = try ExtensionPackage.verifySignature(at: bundle)
+        XCTAssertTrue(publisher.isLocalAdHoc)
+        XCTAssertFalse(publisher.isDevelopment)
+        XCTAssertFalse(try XCTUnwrap(publisher.codeHash).isEmpty)
+        // Signature acceptance alone must not reach dlopen, even in an opted-in host.
+        XCTAssertThrowsError(try ExtensionRuntime(url: bundle) { _, _, _ in }) { error in
+            guard case ExtensionError.unapprovedPublisher = error else {
+                return XCTFail("Expected runtime approval rejection, got \(error)")
+            }
+        }
+        // Even a catalog claiming the local identity's team ID cannot accept it.
+        XCTAssertThrowsError(try ExtensionInstallation.stage(source: bundle,
+            directory: root.appendingPathComponent("staging"),
+            expected: .init(id: manifest.id, version: manifest.version, publisherTeamID: publisher.teamID))) { error in
+            guard case ExtensionError.unexpectedPackage = error else {
+                return XCTFail("Expected catalog identity rejection, got \(error)")
+            }
+        }
+        #else
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle))
+        #endif
+        try Data("tampered".utf8).write(to: resource)
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle))
+        // Removing a signature is not a local signature either.
+        let unsign = Process()
+        unsign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        unsign.arguments = ["--remove-signature", executable.path]
+        try unsign.run()
+        unsign.waitUntilExit()
+        XCTAssertEqual(unsign.terminationStatus, 0)
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle))
+    }
+
     func testPublisherRequirementAndActivityModes() throws {
         var requirement: SecRequirement?
         XCTAssertEqual(SecRequirementCreateWithString(ExtensionPackage.publisherRequirement as CFString, [], &requirement), errSecSuccess)

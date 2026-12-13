@@ -35,7 +35,8 @@ enum ExtensionInstallation {
             guard stagedManifest == manifest else { throw ExtensionError.invalidPackage }
             let publisher = try ExtensionPackage.verifySignature(at: staging)
             if let expected {
-                guard manifest.id == expected.id, manifest.version == expected.version,
+                guard !publisher.isLocalAdHoc,
+                      manifest.id == expected.id, manifest.version == expected.version,
                       publisher.teamID == expected.publisherTeamID else { throw ExtensionError.unexpectedPackage }
             }
             return StagedPackage(url: staging, manifest: manifest, publisher: publisher)

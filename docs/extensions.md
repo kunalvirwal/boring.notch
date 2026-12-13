@@ -14,7 +14,7 @@ bash examples/live-activity-extension/smoke.sh
 bash examples/live-activity-extension/smoke-install.sh
 ```
 
-The example imports AppKit/SwiftUI, not the Boring Notch Swift module. It builds a `.bnplugin` plus a ZIP and exercises the actual package/runtime API in an isolated smoke host. Its local ad-hoc signature is only for explicit Debug development mode:
+The example imports AppKit/SwiftUI, not the Boring Notch Swift module. It builds a `.bnplugin` plus a ZIP and exercises the actual package/runtime API in an isolated smoke host. Its local ad-hoc signature is for explicit Debug development mode (or the personal Release opt-in below):
 
 ```sh
 open -n '/path/to/Boring Notch.app' \
@@ -23,6 +23,35 @@ open -n '/path/to/Boring Notch.app' \
 ```
 
 These environment overrides are compiled out of Release. Development packages still need an intact code signature. The sample builds for the current architecture; produce arm64 and x86_64 slices if you distribute to both.
+
+## Personal optimized Release opt-in
+
+Official/default Release builds still require valid, notarized Developer ID extensions. For a personal optimized host build only, explicitly add `BN_LOCAL_ADHOC_EXTENSIONS` to Swift's active compilation conditions. It is not enabled in project settings and is not a runtime environment override.
+
+With full Xcode installed and your own existing signing setup, build into a separate directory:
+
+```sh
+# Set this to your own signing team; no repository/private team is required.
+export BN_PERSONAL_TEAM_ID='YOUR_TEAM_ID'
+xcodebuild -project boringNotch.xcodeproj -scheme boringNotch \
+  -configuration Release -derivedDataPath /tmp/boring-notch-local-release \
+  DEVELOPMENT_TEAM="$BN_PERSONAL_TEAM_ID" \
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) BN_LOCAL_ADHOC_EXTENSIONS' \
+  build
+```
+
+Keep `$(inherited)` (single quotes prevent shell expansion), and do not add `DEBUG`. Release retains its normal optimization settings. This command does not install or replace an app. Signing/provisioning must already work with your own configuration; the flag does not supply credentials or alter signing, sandbox entitlements, hardened runtime, quarantine, or macOS security. Do not disable those protections to get a build or extension to run.
+
+The normal Developer ID/notarized check runs first. Only if it fails does this build accept a strictly valid, all-architectures ad-hoc signature with a nonempty code-directory hash. Unsigned, modified, or otherwise untrusted certificate-signed bundles are not accepted as local. Install personal bundles through **Settings → Extensions**, not the catalog/Store: catalog-expected installs reject local identities.
+
+The existing review dialog identifies the build as local, with **no verified publisher or notarization**, and shows its code hash. There is no Debug-style automatic approval. Approval is stored separately from Developer ID publisher approvals and applies to one manifest ID and code hash; a rebuilt/changed hash requires review again. Loading re-verifies the signature and approval, and uninstall clears the approval. Already-loaded native code still requires a host restart after replacement. Extensions execute inside the host with its access; approve only code you trust. Omitting the compilation condition restores the default signature policy, even if local approvals remain in preferences.
+
+Focused policy checks (no app installation):
+
+```sh
+swift test -c release --filter ExtensionPackageTests
+swift test -c release -Xswiftc -DBN_LOCAL_ADHOC_EXTENSIONS --filter ExtensionPackageTests
+```
 
 ## Package
 
