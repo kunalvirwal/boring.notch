@@ -71,6 +71,7 @@ final class TabSwitchingController {
             textView.doCommand(by: step < 0
                 ? #selector(NSResponder.moveToLeftEndOfLine(_:))
                 : #selector(NSResponder.moveToRightEndOfLine(_:)))
+            NotchAutoCloseTimer.shared.noteInteraction()
             return
         }
 
@@ -82,6 +83,7 @@ final class TabSwitchingController {
               target != coordinator.currentView else { return }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         withAnimation(reduceMotion ? nil : .smooth) { coordinator.currentView = target }
+        NotchAutoCloseTimer.shared.noteInteraction()
     }
 
     private func editingTextView() -> NSTextView? {

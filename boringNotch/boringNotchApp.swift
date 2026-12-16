@@ -135,7 +135,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     var quickShareService = QuickShareService.shared
-    var closeNotchTask: Task<Void, Never>?
     private lazy var windowManager = NotchWindowManager(camera: camera)
     private var onboardingWindowController: NSWindowController?
     private var screenLockedObserver: Any?
@@ -306,8 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                self.closeNotchTask?.cancel()
-                self.closeNotchTask = nil
+                await MainActor.run { NotchAutoCloseTimer.shared.cancel() }
 
                 switch viewModel.notchState {
                 case .closed:
@@ -317,15 +315,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     guard didOpen else { return }
 
-                    let task = Task { [weak viewModel] in
-                        do {
-                            try await Task.sleep(for: .seconds(3))
-                            await MainActor.run {
-                                viewModel?.close()
-                            }
-                        } catch { }
+                    // Close once idle; tab switches, clicks, scrolling and
+                    // typing in the notch restart the countdown.
+                    await MainActor.run {
+                        let manager = self.windowManager
+                        NotchAutoCloseTimer.shared.arm(viewModel) { [weak viewModel] in
+                            guard let uuid = viewModel?.screenUUID else { return manager.window }
+                            return manager.windows[uuid] ?? manager.window
+                        }
                     }
-                    self.closeNotchTask = task
                 case .open:
                     await MainActor.run {
                         viewModel.close()
