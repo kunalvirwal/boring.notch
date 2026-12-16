@@ -125,6 +125,22 @@ struct WebhookSmoke {
             try capture(tab.view, size: size, to: renders.appendingPathComponent("7-tab-\(presentation).png"))
         }
 
+        // The server switch in the Webhook tab turns the listener off and on.
+        runtime.send(event: "dev.kunalvirwal.notch-webhook.server-off")
+        try require(waitFor { (try? http("GET", "/health")) == nil }, "switch off closes the port")
+        try require(defaults.object(forKey: defaultsPrefix + "enabled") as? Bool == false, "off is remembered")
+        for presentation in [ExtensionTabPresentation.regular, .compact] {
+            let size = presentation == .compact ? CGSize(width: 336, height: 132) : CGSize(width: 578, height: 132)
+            guard let tab = runtime.tabController(id: "inbox", context: ExtensionTabLayoutContext(
+                presentation: presentation, displayID: nil, contentSize: size)) else {
+                throw SmokeFailure.failed("\(presentation) tab controller while off")
+            }
+            try capture(tab.view, size: size, to: renders.appendingPathComponent("8-tab-off-\(presentation).png"))
+        }
+        runtime.send(event: "dev.kunalvirwal.notch-webhook.server-on")
+        try require(waitFor { (try? http("GET", "/health").status) == 200 }, "switch on reopens the port")
+        try require(defaults.object(forKey: defaultsPrefix + "enabled") as? Bool == true, "on is remembered")
+
         // Expiry, dismiss and clear.
         try require(try http("POST", "/notify", body: #"{"id":"short","title":"Short","duration":1}"#).status == 200, "short notice")
         try settleRunLoop()
@@ -167,7 +183,19 @@ struct WebhookSmoke {
     }
 
     @MainActor
-    static func capture(_ view: NSView, size: CGSize, to url: URL) throws {
+    static func capture(_ content: NSView, size: CGSize, to url: URL) throws {
+        var view = content
+        if content.window == nil {
+            // Tabs draw on the notch's black background in dark mode.
+            let container = NSView(frame: NSRect(origin: .zero, size: size))
+            container.wantsLayer = true
+            container.layer?.backgroundColor = NSColor.black.cgColor
+            container.appearance = NSAppearance(named: .darkAqua)
+            content.frame = container.bounds
+            content.autoresizingMask = [.width, .height]
+            container.addSubview(content)
+            view = container
+        }
         if view.window == nil {
             let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
                                   styleMask: .borderless, backing: .buffered, defer: false)

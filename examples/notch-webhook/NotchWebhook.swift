@@ -248,6 +248,16 @@ final class WebhookState: ObservableObject {
     @Published private(set) var history: [Notice] = []
     @Published var serverStatus = "Starting…"
     @Published var isListening = false
+    /// The user's on/off choice, shared by the notch tab and the settings page.
+    @Published private(set) var serverEnabled = WebhookDefaults.enabled
+    var serverEnabledChanged: ((Bool) -> Void)?
+
+    func setServerEnabled(_ enabled: Bool) {
+        guard isAvailable, enabled != serverEnabled else { return }
+        serverEnabled = enabled
+        WebhookDefaults.enabled = enabled
+        serverEnabledChanged?(enabled)
+    }
     @Published private(set) var isAvailable = true
     var activitiesChanged: (() -> Void)?
 
@@ -294,6 +304,7 @@ final class WebhookState: ObservableObject {
 
     func shutdown() {
         activitiesChanged = nil
+        serverEnabledChanged = nil
         isAvailable = false
         active.removeAll()
     }
@@ -694,14 +705,25 @@ private struct InboxTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Webhook", systemImage: "bell.badge").font(.headline)
                 Spacer()
-                Circle().fill(state.isListening ? Color.green : Color.red).frame(width: 7, height: 7)
-                Text(state.isListening ? "Listening" : "Off").font(.caption).foregroundStyle(.secondary)
                 if !state.history.isEmpty {
                     Button("Clear") { state.clearHistory() }.controlSize(.small)
                 }
+                Text(statusText).font(.caption).foregroundStyle(statusColor).lineLimit(1)
+                Toggle("Server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .help(state.serverEnabled ? "Turn the webhook server off" : "Turn the webhook server on")
+                    .accessibilityLabel("Webhook server")
+            }
+            if !state.serverEnabled {
+                Text("The server is off. Scripts can't send notifications until you turn it on.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if state.serverEnabled, !state.isListening, state.serverStatus != "Starting…" {
+                Text(state.serverStatus).font(.callout).foregroundStyle(.orange).lineLimit(2)
             }
             if state.history.isEmpty {
                 Text("No notifications yet. Send one with the notch command or curl.")
@@ -718,6 +740,17 @@ private struct InboxTab: View {
         .padding(compact ? 10 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(!state.isAvailable)
+    }
+
+    private var statusText: String {
+        if !state.serverEnabled { return "Off" }
+        if state.isListening { return compact ? "On" : "On · :\(WebhookDefaults.port)" }
+        return state.serverStatus == "Starting…" ? "Starting…" : "Error"
+    }
+
+    private var statusColor: Color {
+        if !state.serverEnabled { return .secondary }
+        return state.isListening ? .green : .orange
     }
 
     private func row(_ notice: Notice) -> some View {
@@ -752,7 +785,6 @@ private struct WebhookSettings: View {
     @State private var portText = String(WebhookDefaults.port)
     @State private var token = WebhookDefaults.token
     @State private var showToken = false
-    @State private var enabled = WebhookDefaults.enabled
     @State private var portError: String?
     let restart: () -> Void
 
@@ -767,11 +799,7 @@ private struct WebhookSettings: View {
                 Text(state.serverStatus)
             }
 
-            Toggle("Enable server", isOn: $enabled)
-                .onChange(of: enabled) { _, value in
-                    WebhookDefaults.enabled = value
-                    restart()
-                }
+            Toggle("Enable server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
 
             HStack {
                 Text("Port")
@@ -864,6 +892,7 @@ final class WebhookPlugin {
         self.context = context
         self.command = command
         state.activitiesChanged = { [weak self] in self?.send("activities.changed") }
+        state.serverEnabledChanged = { [weak self] _ in self?.startServer() }
         expiryTimer = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -880,7 +909,7 @@ final class WebhookPlugin {
     func startServer() {
         server?.stop()
         server = nil
-        guard state.isAvailable, WebhookDefaults.enabled else {
+        guard state.isAvailable, state.serverEnabled else {
             state.isListening = false
             state.serverStatus = "Server is off"
             return
@@ -954,6 +983,9 @@ final class WebhookPlugin {
     func event(_ name: String) {
         switch name {
         case "wake", "session-active": state.expire()
+        // Same as the switch in the Webhook tab; used by the smoke test.
+        case "dev.kunalvirwal.notch-webhook.server-off": state.setServerEnabled(false)
+        case "dev.kunalvirwal.notch-webhook.server-on": state.setServerEnabled(true)
         default: break
         }
     }
