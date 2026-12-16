@@ -17,7 +17,13 @@ final class BoringViewModel: NSObject, ObservableObject {
     let animation: Animation?
     let dropInteraction = DropInteractionState()
 
-    @Published private(set) var notchState: NotchState = .closed
+    @Published private(set) var notchState: NotchState = .closed {
+        didSet {
+            guard notchState != oldValue else { return }
+            let model = self
+            Task { @MainActor in TabSwitchingController.shared.notchStateChanged(model) }
+        }
+    }
 
     var cancellables: Set<AnyCancellable> = []
 

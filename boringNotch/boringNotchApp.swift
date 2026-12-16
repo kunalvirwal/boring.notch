@@ -285,6 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        TabSwitchingController.shared.start()
+
         KeyboardShortcuts.onKeyDown(for: .toggleNotchOpen) { [weak self] in
             Task { [weak self] in
                 guard let self = self else { return }

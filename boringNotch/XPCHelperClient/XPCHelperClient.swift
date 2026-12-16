@@ -26,7 +26,8 @@ final class XPCHelperClient: NSObject, ObservableObject {
         super.init()
     }
 
-    private let serviceName = "theboringteam.boringnotch.BoringNotchXPCHelper"
+    /// The embedded helper's bundle ID is the app's own ID plus this suffix.
+    private let serviceName = (Bundle.main.bundleIdentifier ?? "theboringteam.boringnotch") + ".BoringNotchXPCHelper"
 
     /// Coarse, UI-friendly view of helper connectivity. Flips to false from
     /// the connection's interruption/invalidation handlers so a crashed

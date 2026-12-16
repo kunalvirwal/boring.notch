@@ -34,9 +34,14 @@ struct TabSelectionView: View {
     @Namespace var animation
 
     private var tabs: [TabModel] {
+        Self.availableTabs(registry: registry, shelfEnabled: shelfEnabled, compact: compactMode)
+    }
+
+    /// The tabs in strip order. Keyboard tab switching uses the same order.
+    static func availableTabs(registry: ExtensionTabRegistry, shelfEnabled: Bool, compact: Bool) -> [TabModel] {
         var result = [TabModel(label: "Home", icon: "house.fill", view: .home)]
         if shelfEnabled { result.append(TabModel(label: "Shelf", icon: "tray.fill", view: .shelf)) }
-        result += registry.tabs(for: compactMode ? .compact : .regular).map {
+        result += registry.tabs(for: compact ? .compact : .regular).map {
             TabModel(label: $0.descriptor.title, icon: $0.systemSymbol, view: .extensionTab($0.id), iconImage: $0.iconImage)
         }
         return result
