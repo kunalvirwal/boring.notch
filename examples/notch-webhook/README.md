@@ -35,7 +35,7 @@ Needs full Xcode (not just the Command Line Tools).
 
 ```sh
 bash examples/notch-webhook/build.sh     # dist/dev.kunalvirwal.notch-webhook.bnplugin + dist/NotchWebhook.zip
-bash examples/notch-webhook/smoke.sh     # 41 checks against the host's real runtime, plus renders
+bash examples/notch-webhook/smoke.sh     # checks against the host's real runtime, plus renders
 ```
 
 `build.sh` produces a universal (arm64 + x86_64) bundle. By default it is ad-hoc
@@ -59,10 +59,10 @@ export NOTCH_TOKEN=…
 export NOTCH_PORT=47474
 ```
 
-Then put the `notch` script on your `PATH`, for example:
+Then put the `notch` script on your `PATH`, for example in `~/.local/bin`:
 
 ```sh
-ln -s "$PWD/examples/notch-webhook/notch" /usr/local/bin/notch
+ln -s "$PWD/examples/notch-webhook/notch" ~/.local/bin/notch
 ```
 
 ## The `notch` command
@@ -77,7 +77,7 @@ ln -s "$PWD/examples/notch-webhook/notch" /usr/local/bin/notch
 | `--title-color C` / `--body-color C` | Text colours |
 | `--id ID` | Update or replace a notification instead of adding a new one |
 | `--progress 0..1` | Show a progress ring |
-| `--duration S` | Seconds to show (default 6); `0` keeps it until dismissed |
+| `--duration S` | Seconds to show; `0` keeps it until dismissed. Without it, the **Default duration** setting applies (6 unless changed) |
 | `--priority P` | `passive`, `active` (default) or `timeSensitive` |
 | `--dismiss ID` / `--clear` | Remove one or all notifications |
 
@@ -100,5 +100,22 @@ curl -s localhost:47474/notify -H "Authorization: Bearer $NOTCH_TOKEN" \
 | `POST /clear` | none | Removes all |
 | `GET /health` | none, no token needed | `{"ok":true}` |
 
-Sending an existing `id` updates only the fields you include, which is how to
-move a progress ring or change a message in place.
+Sending the `id` of a notification that is still showing updates only the
+fields you include, which is how to move a progress ring or change a message in
+place. Reusing the `id` of one that has already gone starts a new notification.
+
+## Where notifications live
+
+Nothing is written to disk. Notifications exist only in the extension's memory
+inside Boring Notch:
+
+- **In the notch**: up to 8 at a time. Each leaves when its duration ends (checked
+  every second), when you dismiss it (`/dismiss`, `notch --dismiss`, or × in the
+  tab), on `/clear`, or when a ninth arrives and the oldest is dropped.
+- **Webhook tab history**: the last 50, newest first. Older ones drop off; the
+  tab's **Clear** button empties it.
+- **Everything is gone** when Boring Notch quits or restarts, or the extension
+  is disabled, uninstalled or updated.
+
+Settings (on/off, port, default duration, token) are kept in Boring Notch's
+preferences, so they survive restarts.

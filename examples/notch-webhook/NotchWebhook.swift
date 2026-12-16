@@ -23,6 +23,9 @@ enum WebhookDefaults {
     private static let portKey = prefix + "port"
     private static let tokenKey = prefix + "token"
     private static let enabledKey = prefix + "enabled"
+    private static let durationKey = prefix + "defaultDuration"
+    static let fallbackDuration: Double = 6
+    static let durationRange: ClosedRange<Double> = 0...86_400
 
     static var port: UInt16 {
         get {
@@ -30,6 +33,17 @@ enum WebhookDefaults {
             return (1024...65535).contains(stored) ? UInt16(stored) : defaultPort
         }
         set { UserDefaults.standard.set(Int(newValue), forKey: portKey) }
+    }
+
+    /// Seconds a notification shows when the request gives no duration.
+    /// 0 keeps it until dismissed.
+    static var defaultDuration: Double {
+        get {
+            guard let stored = UserDefaults.standard.object(forKey: durationKey) as? Double,
+                  stored.isFinite, durationRange.contains(stored) else { return fallbackDuration }
+            return stored
+        }
+        set { UserDefaults.standard.set(newValue, forKey: durationKey) }
     }
 
     static var enabled: Bool {
@@ -114,7 +128,6 @@ enum NoticeParser {
     static let maximumTitleBytes = 120
     static let maximumBodyBytes = 500
     static let maximumImageBytes = 256 * 1024
-    static let defaultDuration: Double = 6
 
     static func isValidID(_ id: String) -> Bool {
         id.utf8.count <= 64 && id.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"#, options: .regularExpression) != nil
@@ -152,7 +165,8 @@ enum NoticeParser {
     }
 
     @MainActor
-    static func notice(from request: NoticeRequest, existing: Notice?, now: Date = Date()) throws -> Notice {
+    static func notice(from request: NoticeRequest, existing: Notice?, now: Date = Date(),
+                       defaultDuration: Double = WebhookDefaults.defaultDuration) throws -> Notice {
         let title = truncated(request.title ?? existing?.title ?? "", bytes: maximumTitleBytes)
         let body = truncated(request.body ?? existing?.body ?? "", bytes: maximumBodyBytes)
         guard !title.isEmpty || !body.isEmpty else { throw RequestError.badRequest("title or body is required") }
@@ -262,7 +276,9 @@ final class WebhookState: ObservableObject {
     var activitiesChanged: (() -> Void)?
 
     func upsert(_ request: NoticeRequest, now: Date = Date()) throws -> Notice {
-        let existing = request.id.flatMap { id in active.first { $0.id == id } ?? history.first { $0.id == id } }
+        // Only a notification still showing is updated in place. Reusing the id of
+        // one that has gone starts a new notification with fresh defaults.
+        let existing = request.id.flatMap { id in active.first { $0.id == id } }
         let notice = try NoticeParser.notice(from: request, existing: existing, now: now)
         active.removeAll { $0.id == notice.id }
         active.insert(notice, at: 0)
@@ -786,6 +802,8 @@ private struct WebhookSettings: View {
     @State private var token = WebhookDefaults.token
     @State private var showToken = false
     @State private var portError: String?
+    @State private var durationText = WebhookSettings.format(WebhookDefaults.defaultDuration)
+    @State private var durationError: String?
     let restart: () -> Void
 
     var body: some View {
@@ -800,6 +818,19 @@ private struct WebhookSettings: View {
             }
 
             Toggle("Enable server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Default duration")
+                    TextField("6", text: $durationText).frame(width: 70)
+                        .onSubmit(applyDuration)
+                    Text("seconds")
+                    Button("Apply", action: applyDuration)
+                    if let durationError { Text(durationError).foregroundStyle(.red).font(.caption) }
+                }
+                Text("Used when a script sends no duration. 0 keeps notifications until dismissed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             HStack {
                 Text("Port")
@@ -847,6 +878,21 @@ private struct WebhookSettings: View {
         portError = nil
         WebhookDefaults.port = UInt16(value)
         restart()
+    }
+
+    private func applyDuration() {
+        let text = durationText.trimmingCharacters(in: .whitespaces)
+        guard let value = Double(text), value.isFinite, WebhookDefaults.durationRange.contains(value) else {
+            durationError = "Use 0 to 86400"
+            return
+        }
+        durationError = nil
+        WebhookDefaults.defaultDuration = value
+        durationText = Self.format(value)
+    }
+
+    static func format(_ seconds: Double) -> String {
+        seconds.rounded() == seconds ? String(Int(seconds)) : String(seconds)
     }
 
     private func copy(_ text: String) {

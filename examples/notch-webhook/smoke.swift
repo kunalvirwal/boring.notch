@@ -25,7 +25,10 @@ struct WebhookSmoke {
         defaults.set(Int(smokePort), forKey: defaultsPrefix + "port")
         defaults.set(smokeToken, forKey: defaultsPrefix + "token")
         defaults.set(true, forKey: defaultsPrefix + "enabled")
-        defer { ["port", "token", "enabled"].forEach { defaults.removeObject(forKey: defaultsPrefix + $0) } }
+        defaults.removeObject(forKey: defaultsPrefix + "defaultDuration")
+        defer {
+            ["port", "token", "enabled", "defaultDuration"].forEach { defaults.removeObject(forKey: defaultsPrefix + $0) }
+        }
 
         var commands: [String] = []
         let runtime = try ExtensionRuntime(url: bundle) { _, name, _ in
@@ -155,6 +158,37 @@ struct WebhookSmoke {
         try settleRunLoop()
         try require(try runtime.activitySnapshot().activities.isEmpty, "clear removes all")
         try require(runtime.settingsController() != nil, "settings controller")
+
+        // The default duration comes from settings when a request gives none.
+        var sent = Date()
+        try require(try http("POST", "/notify", body: #"{"id":"d6","title":"Default"}"#).status == 200, "no-duration notice")
+        var expiry = try http("POST", "/notify", body: #"{"id":"d6","title":"Default"}"#).json["expiresAt"] as? Int
+        try require(expiry.map { abs(Double($0) - sent.timeIntervalSince1970 - 6) <= 2 } == true, "built-in default is 6 s")
+        defaults.set(20.0, forKey: defaultsPrefix + "defaultDuration")
+        sent = Date()
+        expiry = try http("POST", "/notify", body: #"{"id":"d20","title":"Default"}"#).json["expiresAt"] as? Int
+        try require(expiry.map { abs(Double($0) - sent.timeIntervalSince1970 - 20) <= 2 } == true, "setting changes the default")
+        defaults.set(0.0, forKey: defaultsPrefix + "defaultDuration")
+        let sticky = try http("POST", "/notify", body: #"{"id":"d0","title":"Sticky"}"#)
+        try require(sticky.status == 200 && sticky.json["expiresAt"] == nil, "default 0 keeps until dismissed")
+        defaults.set(-5.0, forKey: defaultsPrefix + "defaultDuration")
+        sent = Date()
+        expiry = try http("POST", "/notify", body: #"{"id":"dbad","title":"Default"}"#).json["expiresAt"] as? Int
+        try require(expiry.map { abs(Double($0) - sent.timeIntervalSince1970 - 6) <= 2 } == true, "invalid setting falls back to 6 s")
+        defaults.removeObject(forKey: defaultsPrefix + "defaultDuration")
+        try require(try http("POST", "/clear", body: "").status == 200, "clear defaults test")
+
+        // Reusing the id of a notification that has gone starts fresh.
+        try require(try http("POST", "/notify", body: #"{"id":"reuse","title":"Done","icon":"checkmark","duration":1}"#).status == 200,
+                    "short notice to reuse")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.2))
+        try require(try !runtime.activitySnapshot().activities.contains { $0.id == "reuse" }, "reused id expired")
+        let revived = try http("POST", "/notify", body: #"{"id":"reuse","title":"Again","progress":0.8}"#)
+        try require(revived.status == 200 && revived.json["expiresAt"] != nil, "revived id gets a fresh expiry")
+        try settleRunLoop()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
+        try require(try runtime.activitySnapshot().activities.contains { $0.id == "reuse" }, "revived id stays visible")
+        try require(try http("POST", "/clear", body: "").status == 200, "clear reuse test")
 
         // Stopping the extension closes the port.
         runtime.stop()
