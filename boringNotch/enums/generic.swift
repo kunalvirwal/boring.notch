@@ -38,7 +38,7 @@ enum MirrorShapeEnum: String, Defaults.Serializable {
 }
 
 enum WindowHeightMode: String, Defaults.Serializable {
-    case matchMenuBar = "Match menubar height"
+    case matchMenuBar = "Match menu bar height"
     case matchRealNotchSize = "Match real notch height"
     case custom = "Custom height"
 }
