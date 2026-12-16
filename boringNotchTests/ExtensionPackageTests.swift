@@ -179,4 +179,83 @@ final class ExtensionPackageTests: XCTestCase {
         XCTAssertFalse(always.receivesUpdates(locked: false, awake: true, sessionActive: true, requested: false))
     }
 
+    func testTrustedTeamIDsAreStrictlyParsed() throws {
+        XCTAssertEqual(ExtensionPackage.parseTrustedTeamIDs(""), [])
+        XCTAssertEqual(ExtensionPackage.parseTrustedTeamIDs("$(BN_TRUSTED_EXTENSION_TEAM_IDS)"), [])
+        XCTAssertEqual(ExtensionPackage.parseTrustedTeamIDs(" ABCDE12345, ABCDE12345\nZZZZZ00000 "),
+                       ["ABCDE12345", "ZZZZZ00000"])
+        // Wrong length, lowercase and requirement-language injection are all dropped.
+        XCTAssertEqual(ExtensionPackage.parseTrustedTeamIDs("ABC abcde12345 ABCDE123456 \"X\"or\"Y\" ABCDE12345\""), [])
+        XCTAssertNil(ExtensionPackage.trustedTeamRequirement(for: []))
+        XCTAssertNil(ExtensionPackage.trustedTeamRequirement(for: ["not-a-team"]))
+        let source = try XCTUnwrap(ExtensionPackage.trustedTeamRequirement(for: ["ABCDE12345", "ZZZZZ00000"]))
+        XCTAssertEqual(source, #"anchor apple generic and (certificate leaf[subject.OU] = "ABCDE12345" or certificate leaf[subject.OU] = "ZZZZZ00000")"#)
+        var requirement: SecRequirement?
+        XCTAssertEqual(SecRequirementCreateWithString(source as CFString, [], &requirement), errSecSuccess)
+    }
+
+    func testTrustedTeamDoesNotAcceptAdHocOrPlatformSignatures() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("com.example.team.bnplugin")
+        for path in ["Contents/MacOS", "Contents/Resources"] {
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let info = ["CFBundleIdentifier": "com.example.team", "CFBundleExecutable": "Team", "CFBundlePackageType": "BNDL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        let executable = bundle.appendingPathComponent("Contents/MacOS/Team")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
+        // Apple's own platform binary has no team; trusting a team must not admit it.
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: executable, trustedTeamIDs: ["ABCDE12345"]))
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", bundle.path]
+        try sign.run()
+        sign.waitUntilExit()
+        XCTAssertEqual(sign.terminationStatus, 0)
+        if let publisher = try? ExtensionPackage.verifySignature(at: bundle, trustedTeamIDs: ["ABCDE12345"]) {
+            // Only the separate BN_LOCAL_ADHOC_EXTENSIONS path may accept ad-hoc code.
+            XCTAssertTrue(publisher.isLocalAdHoc)
+            XCTAssertFalse(publisher.isTrustedTeam)
+        }
+    }
+
+    /// Opt-in: BN_TEST_TEAM_SIGN_IDENTITY="Apple Development: …" BN_TEST_TEAM_ID=XXXXXXXXXX swift test
+    func testTrustedTeamAcceptsRealTeamSignatureWhenConfigured() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let identity = environment["BN_TEST_TEAM_SIGN_IDENTITY"], let team = environment["BN_TEST_TEAM_ID"] else {
+            throw XCTSkip("Set BN_TEST_TEAM_SIGN_IDENTITY and BN_TEST_TEAM_ID to sign with a real certificate")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appendingPathComponent("com.example.team-signed.bnplugin")
+        for path in ["Contents/MacOS", "Contents/Resources"] {
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let info = ["CFBundleIdentifier": "com.example.team-signed", "CFBundleExecutable": "Team", "CFBundlePackageType": "BNDL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        let resource = bundle.appendingPathComponent("Contents/Resources/manifest.json")
+        try Data("{}".utf8).write(to: resource)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"),
+                                         to: bundle.appendingPathComponent("Contents/MacOS/Team"))
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--options", "runtime", "--sign", identity, bundle.path]
+        try sign.run()
+        sign.waitUntilExit()
+        XCTAssertEqual(sign.terminationStatus, 0)
+
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle, trustedTeamIDs: []))
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle, trustedTeamIDs: ["ZZZZZ00000"]))
+        let publisher = try ExtensionPackage.verifySignature(at: bundle, trustedTeamIDs: [team])
+        XCTAssertTrue(publisher.isTrustedTeam)
+        XCTAssertFalse(publisher.isLocalAdHoc)
+        XCTAssertEqual(publisher.teamID, team)
+        XCTAssertTrue(publisher.reviewIdentity.contains("not notarized"))
+        try Data("tampered".utf8).write(to: resource)
+        XCTAssertThrowsError(try ExtensionPackage.verifySignature(at: bundle, trustedTeamIDs: [team]))
+    }
+
 }

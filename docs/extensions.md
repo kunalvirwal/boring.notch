@@ -53,6 +53,37 @@ swift test -c release --filter ExtensionPackageTests
 swift test -c release -Xswiftc -DBN_LOCAL_ADHOC_EXTENSIONS --filter ExtensionPackageTests
 ```
 
+## Trusting your own team
+
+A host build can also trust extensions signed by certificates from specific Apple teams, such as an **Apple Development** certificate, without notarization. Set the `BN_TRUSTED_EXTENSION_TEAM_IDS` build setting to one or more Team IDs, separated by spaces:
+
+```sh
+xcodebuild -project boringNotch.xcodeproj -scheme boringNotch \
+  -configuration Release -derivedDataPath /tmp/boring-notch-team-release \
+  DEVELOPMENT_TEAM="$BN_PERSONAL_TEAM_ID" \
+  BN_TRUSTED_EXTENSION_TEAM_IDS="$BN_PERSONAL_TEAM_ID" \
+  build
+```
+
+The setting is written into the app's signed `Info.plist` as `BNTrustedExtensionTeamIDs`. It is empty by default, so official builds keep the Developer ID and notarization policy. Only values of exactly ten uppercase letters or digits are used; anything else is ignored.
+
+The normal notarized check runs first. If it fails, the host accepts a strictly valid, all-architectures signature that chains to Apple's anchor and whose leaf certificate belongs to a listed team, and whose reported Team ID matches. Ad-hoc, platform and other teams' signatures are not accepted by this path. The review dialog names the publisher and says it is trusted by this build and not notarized. Approval is stored by extension ID and Team ID, like a Developer ID publisher, so rebuilding and re-signing an extension with the same team does not ask again. This can be combined with `BN_LOCAL_ADHOC_EXTENSIONS`.
+
+Sign an extension with your certificate, for example:
+
+```sh
+codesign --force --options runtime --sign "Apple Development" path/to/com.example.focus.bnplugin
+```
+
+This does not change how macOS Gatekeeper treats quarantined, non-notarized code; see [local-release-extensions.md](local-release-extensions.md#observed-macos-gatekeeper-issue).
+
+To check a real signature against this policy:
+
+```sh
+BN_TEST_TEAM_SIGN_IDENTITY="<certificate SHA-1 or name>" BN_TEST_TEAM_ID="$BN_PERSONAL_TEAM_ID" \
+  swift test --filter ExtensionPackageTests
+```
+
 ## Package
 
 ```text

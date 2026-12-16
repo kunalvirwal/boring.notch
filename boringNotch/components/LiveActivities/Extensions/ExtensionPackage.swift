@@ -117,8 +117,37 @@ enum ExtensionPackage {
 
     static let publisherRequirement = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized"
 
+    /// Info.plist key filled from the `BN_TRUSTED_EXTENSION_TEAM_IDS` build setting.
+    static let trustedTeamIDsInfoKey = "BNTrustedExtensionTeamIDs"
+
+    /// Team IDs this build trusts in addition to notarized Developer ID publishers.
+    /// Empty unless the build sets `BN_TRUSTED_EXTENSION_TEAM_IDS`.
+    static var trustedTeamIDs: [String] {
+        parseTrustedTeamIDs(Bundle.main.object(forInfoDictionaryKey: trustedTeamIDsInfoKey) as? String ?? "")
+    }
+
+    /// Accepts space- or comma-separated Apple Team IDs. Anything that is not exactly
+    /// ten uppercase letters or digits is dropped, so a value can never alter the
+    /// code requirement it is placed into.
+    static func parseTrustedTeamIDs(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        return raw.split(whereSeparator: { $0 == " " || $0 == "," || $0.isNewline })
+            .map(String.init)
+            .filter { $0.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil }
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// Any Apple-issued code-signing certificate (Apple Development, Apple Distribution,
+    /// Developer ID) whose leaf belongs to one of the given teams. Not notarized.
+    static func trustedTeamRequirement(for teamIDs: [String]) -> String? {
+        let teams = parseTrustedTeamIDs(teamIDs.joined(separator: " "))
+        guard !teams.isEmpty else { return nil }
+        let clauses = teams.map { "certificate leaf[subject.OU] = \"\($0)\"" }.joined(separator: " or ")
+        return "anchor apple generic and (\(clauses))"
+    }
+
     @discardableResult
-    static func verifySignature(at url: URL) throws -> ExtensionPublisher {
+    static func verifySignature(at url: URL, trustedTeamIDs: [String] = trustedTeamIDs) throws -> ExtensionPublisher {
         var code: SecStaticCode?
         var requirement: SecRequirement?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
@@ -137,7 +166,19 @@ enum ExtensionPackage {
         #endif
         guard SecRequirementCreateWithString(publisherRequirement as CFString, [], &requirement) == errSecSuccess,
               let requirement else { throw ExtensionError.untrustedSignature }
-        guard SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else {
+        let isNotarized = SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
+        var isTrustedTeam = false
+        if !isNotarized, let source = trustedTeamRequirement(for: trustedTeamIDs) {
+            // Builds that name their own teams also accept those teams' non-notarized
+            // signatures. The default empty setting leaves this path unreachable.
+            var teamRequirement: SecRequirement?
+            if SecRequirementCreateWithString(source as CFString, [], &teamRequirement) == errSecSuccess,
+               let teamRequirement,
+               SecStaticCodeCheckValidity(code, flags, teamRequirement) == errSecSuccess {
+                isTrustedTeam = true
+            }
+        }
+        guard isNotarized || isTrustedTeam else {
             #if BN_LOCAL_ADHOC_EXTENSIONS
             // Personal builds only: never turn a failed certificate signature into
             // a local identity. Require an intact, explicitly ad-hoc signature.
@@ -162,8 +203,13 @@ enum ExtensionPackage {
         }
         let certificates = values[kSecCodeInfoCertificates as String] as? [SecCertificate]
         let name = certificates?.first.flatMap { SecCertificateCopySubjectSummary($0) as String? } ?? team
+        if isTrustedTeam {
+            // The requirement matched leaf OU; insist the reported team agrees.
+            guard trustedTeamIDs.contains(team) else { throw ExtensionError.untrustedSignature }
+        }
         return ExtensionPublisher(teamID: team, name: name, isDevelopment: false,
-                                  codeHash: values[kSecCodeInfoUnique as String] as? Data)
+                                  codeHash: values[kSecCodeInfoUnique as String] as? Data,
+                                  isTrustedTeam: isTrustedTeam)
     }
 
     private static func signingInformation(_ code: SecStaticCode) throws -> [String: Any] {
@@ -180,10 +226,15 @@ struct ExtensionPublisher: Equatable, Sendable {
     let isDevelopment: Bool
     var codeHash: Data? = nil
     var isLocalAdHoc = false
+    /// Accepted because this build trusts the team, not because it is notarized.
+    var isTrustedTeam = false
 
     var reviewIdentity: String {
         if isLocalAdHoc {
             return "Local ad-hoc build — no verified publisher or notarization. Approval applies only to this extension ID and code hash: \(codeHash?.map { String(format: "%02x", $0) }.joined() ?? "unavailable")"
+        }
+        if isTrustedTeam {
+            return "Publisher: \(name) (\(teamID)). Trusted by this build; not notarized."
         }
         return "Publisher: \(name) (\(teamID))."
     }
