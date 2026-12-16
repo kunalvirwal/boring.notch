@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Send a notification to the Boring Notch webhook.
+
+  notch "Build done" "api deployed in 42s" --icon checkmark.circle.fill --color green
+  notch "WhatsApp" "Riya: lunch?" --app WhatsApp --title-color "#25D366"
+  notch "Claude" "needs approval" --app Claude --title-color "#D97757"
+  notch "Docker" "build finished" --image https://example.com/docker.png
+  notch "Upload" "photos.zip" --id upload --progress 0.4 --duration 0
+  notch --dismiss upload
+  notch --clear
+
+Reads NOTCH_TOKEN (required) and NOTCH_PORT (default 47474) from the
+environment. Copy both from the extension's settings ("Copy shell setup").
+"""
+
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+MAX_IMAGE_BYTES = 256 * 1024
+
+
+def resolve_app(value: str) -> str:
+    """Accept a bundle id as is; look an app name up with osascript."""
+    if any(character in value for character in '"\\'):
+        sys.exit("notch: app names cannot contain quotes or backslashes")
+    if "." in value and " " not in value:
+        return value
+    result = subprocess.run(["osascript", "-e", f'id of app "{value}"'], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        sys.exit(f"notch: no app named {value!r} is installed")
+    return result.stdout.strip()
+
+
+def read_image(source: str) -> bytes:
+    if source.startswith("https://"):
+        with urllib.request.urlopen(source, timeout=10) as response:
+            data = response.read(MAX_IMAGE_BYTES + 1)
+    elif source.startswith("http://"):
+        sys.exit("notch: use an https URL for --image")
+    else:
+        with open(os.path.expanduser(source), "rb") as handle:
+            data = handle.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        sys.exit("notch: --image must be 256 KB or smaller")
+    return data
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="notch", description="Show a notification in the notch.")
+    parser.add_argument("title", nargs="?", help="bold text beside the icon")
+    parser.add_argument("body", nargs="?", help="text on the other side of the notch")
+    parser.add_argument("--id", help="reuse an id to update or replace a notification")
+    parser.add_argument("--icon", help="SF Symbol name, such as message.fill")
+    parser.add_argument("--app", help="use an installed app's icon: a name (Claude, Docker) or bundle id")
+    parser.add_argument("--image", help="PNG or JPEG for the icon: a file path or an https URL (max 256 KB)")
+    parser.add_argument("--color", help="icon background and progress colour: #RRGGBB or a name")
+    parser.add_argument("--title-color", dest="titleColor", help="title text colour: #RRGGBB or a name")
+    parser.add_argument("--body-color", dest="bodyColor", help="body text colour: #RRGGBB or a name")
+    parser.add_argument("--duration", type=float, help="seconds to show; 0 keeps it until dismissed (default 6)")
+    parser.add_argument("--progress", type=float, help="0 to 1, shows a progress ring")
+    parser.add_argument("--priority", choices=["passive", "active", "timeSensitive"])
+    parser.add_argument("--dismiss", metavar="ID", help="remove a notification by id")
+    parser.add_argument("--clear", action="store_true", help="remove all notifications")
+    args = parser.parse_args()
+
+    token = os.environ.get("NOTCH_TOKEN")
+    if not token:
+        print("notch: set NOTCH_TOKEN (copy it from the extension's settings)", file=sys.stderr)
+        return 2
+    port = os.environ.get("NOTCH_PORT", "47474")
+
+    if args.clear:
+        path, payload = "/clear", {}
+    elif args.dismiss:
+        path, payload = "/dismiss", {"id": args.dismiss}
+    else:
+        if not args.title and not args.body:
+            parser.error("give a title, a body, or both")
+        path, payload = "/notify", {}
+        for key in ("id", "title", "body", "icon", "color", "titleColor", "bodyColor", "duration", "progress",
+                    "priority"):
+            value = getattr(args, key)
+            if value is not None:
+                payload[key] = value
+        if args.app:
+            payload["app"] = resolve_app(args.app)
+        if args.image:
+            payload["image"] = base64.b64encode(read_image(args.image)).decode("ascii")
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            message = json.load(error).get("error", error.reason)
+        except ValueError:
+            message = error.reason
+        print(f"notch: {message}", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as error:
+        print(f"notch: cannot reach 127.0.0.1:{port} ({error.reason}). Is Boring Notch running with the extension on?",
+              file=sys.stderr)
+        return 1
+
+    if "id" in result:
+        print(result["id"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
