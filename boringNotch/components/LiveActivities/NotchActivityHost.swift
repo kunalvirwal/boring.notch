@@ -120,8 +120,31 @@ struct NotchActivityHost<Leading: View, Trailing: View>: View {
                 .transition(.opacity)
         }
         .frame(width: metrics.sideWidth, height: metrics.height, alignment: alignment)
-        .clipped()
+        // Clip only the edge that faces the camera cutout. The notch's own
+        // outline bounds the other three, and clipping them here too cut off
+        // the closed album art as it morphed into the open player: the art
+        // grows down and outward while the notch opens, so a closed-height box
+        // sliced off its bottom and outer side.
+        .clipShape(InnerEdgeClip(side: side))
         .contentShape(Rectangle())
+    }
+}
+
+/// The region's rectangle, extended without limit on every side but the one
+/// facing the center of the notch.
+private struct InnerEdgeClip: Shape {
+    let side: ActivitySide
+
+    func path(in rect: CGRect) -> Path {
+        let unbounded: CGFloat = 10_000
+        let minX = side == .leading ? rect.minX - unbounded : rect.minX
+        let maxX = side == .leading ? rect.maxX : rect.maxX + unbounded
+        return Path(CGRect(
+            x: minX,
+            y: rect.minY - unbounded,
+            width: maxX - minX,
+            height: rect.height + 2 * unbounded
+        ))
     }
 }
 
