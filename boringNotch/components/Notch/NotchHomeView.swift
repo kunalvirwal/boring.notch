@@ -40,62 +40,63 @@ struct AlbumArtView: View {
     let albumArtNamespace: Namespace.ID
     @Default(.showMediaSourceAppIcon) private var showMediaSourceAppIcon
 
+    private let cornerRadius = MusicPlayerImageSizes.cornerRadiusInset.opened
+
+    // As in 2.7.3: the artwork is one square, rasterized layer, and it alone
+    // carries the matched geometry. Opening the notch morphs the closed art
+    // into it inside the notch's outline. Nothing larger than the artwork is
+    // inserted at full size while the notch is still growing; the glow below
+    // stays within a few points of the artwork.
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            if Defaults[.lightingEffect] {
-                albumArtBackground
+        Button(action: musicManager.openMusicApp) {
+            ZStack(alignment: .bottomTrailing) {
+                artwork
+                    .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace)
+                    .background(glow)
+                    .overlay(pausedDimming)
+                    .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+
+                appIconOverlay
             }
-            albumArtButton
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(musicManager.isPlaying ? 1 : 0.85)
+        .animation(.spring(response: 0.4, dampingFraction: 0.75, blendDuration: 0), value: musicManager.isPlaying)
+    }
+
+    private var artwork: some View {
+        GeometryReader { geometry in
+            Image(nsImage: musicManager.albumArt)
+                .interpolation(.high)
+                .resizable()
+                .scaledToFill()
+                .frame(width: geometry.size.width, height: geometry.size.width)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .id(musicManager.albumArt)
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.28), value: musicManager.albumArt)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .drawingGroup(opaque: false)
+    }
+
+    @ViewBuilder
+    private var glow: some View {
+        if Defaults[.lightingEffect] {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color(nsColor: musicManager.avgColor).opacity(musicManager.isPlaying ? 0.35 : 0))
+                .blur(radius: 24)
+                .scaleEffect(1.06)
+                .allowsHitTesting(false)
+                .animation(.easeInOut(duration: 0.25), value: musicManager.isPlaying)
         }
     }
 
-    private var albumArtBackground: some View {
-        Image(nsImage: musicManager.albumArt)
-            .resizable().scaledToFit()
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: MusicPlayerImageSizes.cornerRadiusInset.opened)
-            )
-            .scaleEffect(x: 1.3, y: 1.4)
-            .rotationEffect(.degrees(92))
-            .blur(radius: 40)
-            .opacity(musicManager.isPlaying ? 0.5 : 0)
-    }
-
-    private var albumArtButton: some View {
-        ZStack {
-            Button {
-                musicManager.openMusicApp()
-            } label: {
-                ZStack(alignment: .bottomTrailing) {
-                    albumArtImage
-                    appIconOverlay
-                }
-            }
-            .buttonStyle(PlainButtonStyle())
-            .scaleEffect(musicManager.isPlaying ? 1 : 0.85)
-
-            albumArtDarkOverlay
-        }
-    }
-
-    private var albumArtDarkOverlay: some View {
-        Rectangle()
-            .foregroundColor(Color.black)
-            .opacity(musicManager.isPlaying ? 0 : 0.8)
-            .blur(radius: 50)
+    private var pausedDimming: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.black.opacity(musicManager.isPlaying ? 0 : 0.55))
             .allowsHitTesting(false)
-    }
-
-    private var albumArtImage: some View {
-        Image(nsImage: musicManager.albumArt)
-            .interpolation(.high)
-            .resizable().scaledToFit()
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: MusicPlayerImageSizes.cornerRadiusInset.opened)
-            )
-            .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace)
     }
 
     @ViewBuilder
