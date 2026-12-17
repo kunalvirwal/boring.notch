@@ -136,16 +136,9 @@ final class ExtensionExpandedPanel {
                     .padding(.bottom, 14)
             }
             .background(
-                // Frosted glass, like Spotlight, darkened for contrast.
-                ZStack {
-                    PanelMaterial()
-                    LinearGradient(colors: [Color.black.opacity(0.45), Color.black.opacity(0.62)],
-                                   startPoint: .top, endPoint: .bottom)
-                }
+                // Solid black, like the notch it drops from.
+                Color.black
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.05)],
-                                                 startPoint: .top, endPoint: .bottom), lineWidth: 1))
                 .shadow(color: .black.opacity(0.5), radius: 22, y: 12)
             )
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -187,21 +180,9 @@ final class ExtensionExpandedPanel {
             }
             .padding(.horizontal, 16)
             .padding(.top, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 2)
         }
     }
-}
-
-private struct PanelMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 /// Takes the keyboard for text fields and Esc without activating Boring Notch,

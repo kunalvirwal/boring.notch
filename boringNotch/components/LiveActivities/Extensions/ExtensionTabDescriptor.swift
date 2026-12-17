@@ -141,15 +141,15 @@ struct ExtensionTabDescriptor: Decodable, Equatable {
 /// A key a tab handles while it is showing in an open notch, such as ⌘C to
 /// clear. The host registers it only then, and tells the extension with the
 /// event `tab.shortcut:<tab id>:<shortcut id>`. Letters and digits need ⌘ or
-/// ⌃, so a tab can't capture plain typing. The navigation keys up, down and
-/// return may be used alone, for moving through a list in the open notch.
+/// ⌃, so a tab can't capture plain typing. The navigation keys up, down, left,
+/// right, tab and return may be used alone, for moving through the open notch.
 struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
     enum Modifier: String, Decodable, Hashable, Sendable, CaseIterable {
         case command, shift, option, control
     }
 
-    static let maximumCount = 6
-    static let navigationKeys: Set<String> = ["up", "down", "return"]
+    static let maximumCount = 10
+    static let navigationKeys: Set<String> = ["up", "down", "left", "right", "tab", "return"]
 
     let id: String
     let key: String
@@ -186,7 +186,7 @@ struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
             && (title.map { $0.utf8.count <= 64 && $0.rangeOfCharacter(from: .controlCharacters) == nil } ?? true)
     }
 
-    /// Valid, distinct by id and by key combination, and at most four.
+    /// Valid, distinct by id and by key combination, and at most `maximumCount`.
     static func bounded(_ shortcuts: [ExtensionTabShortcut]) -> [ExtensionTabShortcut] {
         var ids = Set<String>()
         var combos = Set<String>()
@@ -213,6 +213,9 @@ struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
         switch key {
         case "up": return text + "↑"
         case "down": return text + "↓"
+        case "left": return text + "←"
+        case "right": return text + "→"
+        case "tab": return text + "⇥"
         case "return": return text + "↩"
         default: return text + key.uppercased()
         }

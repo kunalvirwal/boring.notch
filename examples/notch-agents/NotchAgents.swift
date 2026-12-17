@@ -391,6 +391,8 @@ final class AgentsState: ObservableObject {
     private(set) var isAvailable = true
 
     var activitiesChanged: (() -> Void)?
+    /// The alerts last announced to the host.
+    private var publishedNotices: [AgentNotice] = []
     var serverEnabledChanged: ((Bool) -> Void)?
 
     /// Decisions waiting to be collected by the hook's long poll.
@@ -438,11 +440,6 @@ final class AgentsState: ObservableObject {
         pending.first { $0.id == selectedRequestID } ?? pending.first
     }
 
-    var selectedResolved: ResolvedRequest? {
-        guard let id = selectedRequestID else { return nil }
-        return resolved.first { $0.id == id }
-    }
-
     /// The choices a request offers, in order. A nil decision opens the
     /// drop-down to type or to answer several questions at once.
     func options(for action: PendingAction) -> [RequestOption] {
@@ -463,8 +460,13 @@ final class AgentsState: ObservableObject {
         }
     }
 
-    /// ↑ and ↓ in the tab: through the options of a request, or the sessions.
+    /// ↑ and ↓ in the tab: between waiting requests when their choices sit side
+    /// by side (← → picks one), through a list of choices, or the sessions.
     func moveHighlight(_ offset: Int) {
+        if mode == .needsInput, let action = selectedRequest, optionsSideBySide(action) {
+            moveRequest(offset)
+            return
+        }
         if mode == .needsInput, let action = selectedRequest {
             let count = options(for: action).count
             guard count > 0 else { return }
@@ -472,6 +474,31 @@ final class AgentsState: ObservableObject {
             return
         }
         sessionCursor = step(from: sessionCursor, by: offset)
+    }
+
+    /// Whether the short notch lays a request's options side by side.
+    func optionsSideBySide(_ action: PendingAction) -> Bool {
+        if case .permission = action.kind { return true }
+        return options(for: action).count <= 2
+    }
+
+    /// ← and → in the tab: across side-by-side options, in the order shown.
+    func moveHighlightAcross(_ offset: Int) {
+        guard mode == .needsInput, let action = selectedRequest, optionsSideBySide(action) else { return }
+        moveOption(offset)
+    }
+
+    /// Moves the highlight through the selected request's choices, in the
+    /// order shown. Permission buttons show Deny (option 1) left of Allow (0).
+    func moveOption(_ offset: Int) {
+        guard mode == .needsInput, let action = selectedRequest else { return }
+        if case .permission = action.kind {
+            optionCursor = offset < 0 ? 1 : 0
+            return
+        }
+        let count = options(for: action).count
+        guard count > 0 else { return }
+        optionCursor = optionCursor.map { min(max($0 + offset, 0), count - 1) } ?? (offset > 0 ? 0 : count - 1)
     }
 
     /// Return in the tab. Answers with the highlighted option, or names the
@@ -495,6 +522,18 @@ final class AgentsState: ObservableObject {
         self.mode = mode
         optionCursor = nil
     }
+
+    /// Selects the waiting request before or after the current one.
+    func moveRequest(_ offset: Int) {
+        let ids = pending.map(\.id)
+        guard !ids.isEmpty else { return }
+        let index = selectedRequest.flatMap { ids.firstIndex(of: $0.id) } ?? (offset > 0 ? -1 : ids.count)
+        selectedRequestID = ids[min(max(index + offset, 0), ids.count - 1)]
+        optionCursor = nil
+    }
+
+    /// Tab: between Sessions and Needs input.
+    func toggleMode() { setMode(mode == .sessions ? .needsInput : .sessions) }
 
     func moveSelection(_ offset: Int) { selectedSessionID = step(from: selectedSession?.id, by: offset) }
 
@@ -789,11 +828,12 @@ final class AgentsState: ObservableObject {
                                     detail: working.count > 1 ? "agents" : "\(first.agent) · \(first.project)",
                                     relevance: "passive", expiresAt: nil))
         }
-        if next != notices {
-            notices = next
+        // Compare with what the host last saw: post() and dropNotice() change
+        // `notices` directly, so comparing with it would miss a new "Done".
+        notices = next
+        if next != publishedNotices {
+            publishedNotices = next
             activitiesChanged?()
-        } else if notices.isEmpty {
-            // Nothing changed.
         }
     }
 
@@ -807,6 +847,7 @@ final class AgentsState: ObservableObject {
         activitiesChanged = nil
         serverEnabledChanged = nil
         notices.removeAll()
+        publishedNotices.removeAll()
     }
 }
 
@@ -937,14 +978,54 @@ private struct StateLabel: View {
     }
 }
 
-/// A rounded tile with the agent's initial in its colour.
+/// The icon of the app an agent comes from, when it is installed.
+@MainActor
+enum AgentIcon {
+    private static var cache: [String: NSImage?] = [:]
+
+    private static func bundleIDs(_ name: String) -> [String] {
+        switch name.lowercased() {
+        case "claude": return ["com.anthropic.claudefordesktop"]
+        case "codex", "openai", "chatgpt": return ["com.openai.codex", "com.openai.chat"]
+        case "cursor": return ["com.todesktop.230313mzl4w4u92"]
+        case "gemini": return ["com.google.GeminiMacOS", "com.google.gemini"]
+        default: return []
+        }
+    }
+
+    static func image(for name: String) -> NSImage? {
+        let key = name.lowercased()
+        if let cached = cache[key] { return cached }
+        let url = bundleIDs(name).lazy.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first
+        let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        cache[key] = icon
+        return icon
+    }
+}
+
+/// The agent's app icon, or a rounded tile with its initial in its colour.
 private struct AgentAvatar: View {
     let name: String
     var size: CGFloat = 22
 
     var body: some View {
+        if let icon = AgentIcon.image(for: name) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                // App icons have a transparent margin; scale it away.
+                .frame(width: size * 1.2, height: size * 1.2)
+                .frame(width: size, height: size)
+                .help(name)
+        } else {
+            initial
+        }
+    }
+
+    private var initial: some View {
         let color = Theme.agentColor(name)
-        Text(String(name.prefix(1)).uppercased())
+        return Text(String(name.prefix(1)).uppercased())
             .font(.system(size: size * 0.5, weight: .bold, design: .rounded))
             .foregroundStyle(Color.white)
             .frame(width: size, height: size)
@@ -966,10 +1047,8 @@ private struct StatePill: View {
             Dot(color: color, pulsing: pulsing)
             Text(text)
         }
-        .font(Theme.ui(11, .semibold))
+        .font(Theme.ui(11, .medium))
         .foregroundStyle(color == Theme.dim || color == Theme.faint ? Theme.dim : color)
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(Capsule().fill((color == Theme.dim || color == Theme.faint ? Color.white : color).opacity(0.14)))
         .lineLimit(1)
         .fixedSize()
     }
@@ -1124,26 +1203,32 @@ private struct RequestRow: View {
     let meta: String
     let selected: Bool
     var pulsing = false
+    /// The latest line of the conversation, after the state.
+    var detail = ""
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(alignment: .center, spacing: 10) {
-                AgentAvatar(name: agent, size: 26)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(Theme.ui(13, .medium)).foregroundStyle(Color.white).lineLimit(1)
+            HStack(alignment: .top, spacing: 8) {
+                AgentAvatar(name: agent, size: 18).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
+                        Text(title).font(Theme.ui(12, .semibold)).foregroundStyle(Color.white)
+                        Spacer(minLength: 4)
+                        Text(meta).font(Theme.ui(10)).foregroundStyle(Theme.faint)
+                    }
+                    HStack(spacing: 5) {
                         StatePill(text: status, color: statusColor, pulsing: pulsing)
-                        Text(meta).font(Theme.ui(11)).foregroundStyle(Theme.faint).lineLimit(1)
+                        if !detail.isEmpty {
+                            Text(detail).font(Theme.ui(11)).foregroundStyle(Theme.dim)
+                        }
                     }
                 }
-                Spacer(minLength: 0)
+                .lineLimit(1)
             }
-            .padding(.horizontal, 9).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? AnyShapeStyle(Theme.card) : AnyShapeStyle(Color.clear)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.white.opacity(selected ? 0.1 : 0), lineWidth: 1))
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(selected ? 0.13 : 0.05)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1158,33 +1243,25 @@ private func symbol(for action: PendingAction) -> String {
     }
 }
 
-/// Waiting requests first, then answered ones, newest first.
+/// Requests still waiting for an answer. Answered ones leave the list; each
+/// session's conversation keeps the decision ("You answered: …").
 private struct RequestList: View {
     @ObservedObject var state: AgentsState
 
     var body: some View {
-        if state.pending.isEmpty && state.resolved.isEmpty {
+        if state.pending.isEmpty {
             Text("Nothing needs your input")
                 .font(Theme.ui(12)).foregroundStyle(Theme.faint)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.horizontal, 10).padding(.top, 6)
         } else {
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: 3) {
                     ForEach(state.pending) { action in
                         RequestRow(agent: agentName(action), title: action.title, status: "Waiting", statusColor: Theme.amber,
-                                   meta: meta(action), selected: state.selectedRequest?.id == action.id
-                                       && state.selectedResolved == nil) {
+                                   meta: meta(action), selected: state.selectedRequest?.id == action.id) {
                             state.selectedRequestID = action.id
                             state.optionCursor = nil
-                        }
-                    }
-                    ForEach(state.resolved) { item in
-                        RequestRow(agent: agentName(item.action),
-                                   title: item.action.title, status: item.delivered ? "Delivered" : "Closed",
-                                   statusColor: item.delivered ? Theme.green : Theme.faint,
-                                   meta: meta(item.action), selected: state.selectedResolved?.id == item.id) {
-                            state.selectedRequestID = item.id
                         }
                     }
                 }
@@ -1215,9 +1292,7 @@ private struct RequestDetail: View {
 
     var body: some View {
         Group {
-            if let item = state.selectedResolved {
-                resolvedView(item)
-            } else if let action = state.selectedRequest {
+            if let action = state.selectedRequest {
                 pendingView(action)
             } else {
                 Text(state.pending.isEmpty ? "Requests from your agents show up here." : "")
@@ -1242,13 +1317,14 @@ private struct RequestDetail: View {
             .lineLimit(1)
             if roomy {
                 content(action)
-                    .padding(18)
+                    .padding(12)
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.08)))
                 Spacer(minLength: 0)
             } else {
                 // The notch is short: scroll the request, keep the hints in view.
-                ScrollView { content(action) }.scrollIndicators(.never)
+                // Pad by the 2 pt highlight ring, which the scroll view would clip.
+                ScrollView { content(action).padding(2) }.scrollIndicators(.never).padding(-2)
             }
             footer(action)
         }
@@ -1473,7 +1549,10 @@ private struct RequestDetail: View {
     private func footer(_ action: PendingAction) -> some View {
         let agent = state.session(id: action.sessionID)?.agent ?? action.agent
         return HStack(spacing: 10) {
-            Text(roomy ? "1–9 to choose  ·  ⌘↩ to send" : "↑↓ to choose  ·  ↩ to submit").foregroundStyle(Theme.faint)
+            Text(roomy ? (state.optionsSideBySide(action) && isPermission(action) ? "←→ to choose  ·  ↩ to submit  ·  ⌘↩ Allow"
+                          : "1–9 to choose  ·  ⌘↩ to send")
+                 : state.optionsSideBySide(action) ? (state.pending.count > 1 ? "↑↓ ←→ ↩" : "←→ choose  ·  ↩ submit")
+                 : "↑↓ to choose  ·  ↩ to submit").foregroundStyle(Theme.faint)
             Spacer(minLength: 4)
             Button("Answer in \(agent) instead") { state.decide(action.id, .terminal) }
                 .buttonStyle(.plain)
@@ -1484,27 +1563,9 @@ private struct RequestDetail: View {
         .lineLimit(1)
     }
 
-    // Resolved
-
-    private func resolvedView(_ item: ResolvedRequest) -> some View {
-        VStack(alignment: .leading, spacing: roomy ? 12 : 7) {
-            HStack(spacing: 8) {
-                Label(item.delivered ? "Delivered" : "Closed",
-                      systemImage: item.delivered ? "checkmark.circle.fill" : "minus.circle")
-                    .foregroundStyle(item.delivered ? Theme.green : Theme.faint)
-                Text(origin(item.action)).foregroundStyle(Theme.faint)
-            }
-            .font(Theme.ui(11))
-            Text(item.action.title).font(Theme.ui(roomy ? 17 : 14, .semibold)).foregroundStyle(Color.white)
-                .lineLimit(roomy ? 4 : 2)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Dot(color: item.delivered ? Theme.green : Theme.faint)
-                Text(item.note).foregroundStyle(Theme.dim).lineLimit(roomy ? 4 : 2)
-            }
-            .font(Theme.ui(12))
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    private func isPermission(_ action: PendingAction) -> Bool {
+        if case .permission = action.kind { return true }
+        return false
     }
 
     private func origin(_ action: PendingAction) -> String {
@@ -1590,7 +1651,7 @@ private struct AgentsTab: View {
             row(cells: ["Session", "Project", "Agent", "State", "Updated"]) { text, _ in
                 Text(text).font(Theme.ui(11, .semibold)).foregroundStyle(Theme.faint)
             }
-            .padding(.bottom, 6)
+            .padding(.bottom, 4)
             Rectangle().fill(Theme.hairline).frame(height: 1)
             if state.sessions.isEmpty {
                 empty
@@ -1632,7 +1693,7 @@ private struct AgentsTab: View {
                             .foregroundStyle(column == 0 ? Color.white : Theme.dim)
                     }
                 }
-                .padding(.vertical, 7)
+                .padding(.vertical, 4)
                 Rectangle().fill(Theme.hairline).frame(height: 1)
             }
             .background(state.sessionCursor == session.id ? Theme.fill : Color.clear)
@@ -1666,7 +1727,7 @@ private struct AgentsTab: View {
                             StateLabel(phase: phase(of: session), size: 11)
                         }
                         .lineLimit(1)
-                        .padding(.horizontal, 6).padding(.vertical, 6)
+                        .padding(.horizontal, 6).padding(.vertical, 4)
                         .background(state.sessionCursor == session.id ? Theme.fill : Color.clear)
                         .contentShape(Rectangle())
                     }
@@ -1698,7 +1759,7 @@ private struct AgentsExpanded: View {
     @ObservedObject var state: AgentsState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ModePicker(state: state)
                 Spacer()
@@ -1709,8 +1770,8 @@ private struct AgentsExpanded: View {
                 Group {
                     if state.mode == .sessions { sessionList } else { RequestList(state: state) }
                 }
-                .frame(width: 270)
-                Rectangle().fill(Theme.hairline).frame(width: 1).padding(.horizontal, 14)
+                .frame(width: 240)
+                Rectangle().fill(Theme.hairline).frame(width: 1).padding(.horizontal, 10)
                 Group {
                     if state.mode == .sessions {
                         sessionDetail
@@ -1732,6 +1793,22 @@ private struct AgentsExpanded: View {
                 Button("Next") { move(1) }.keyboardShortcut(.downArrow, modifiers: [])
                 Button("Sessions") { state.setMode(.sessions) }.keyboardShortcut("1", modifiers: .command)
                 Button("Needs input") { state.setMode(.needsInput) }.keyboardShortcut("2", modifiers: .command)
+                Button("Switch view") { state.toggleMode() }.keyboardShortcut(.tab, modifiers: [])
+                // ← → pick Deny or Allow; ↩ answers with it. Only for permissions,
+                // so the arrows still move the cursor in a reply field.
+                if state.mode == .needsInput, let action = state.selectedRequest, case .permission = action.kind {
+                    Button("Deny") { state.moveOption(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("Allow") { state.moveOption(1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                }
+                if state.mode == .needsInput, state.optionCursor != nil {
+                    Button("Answer") {
+                        if let session = state.activateHighlight() {
+                            state.selectedSessionID = session
+                            state.setMode(.sessions)
+                        }
+                    }
+                    .keyboardShortcut(.return, modifiers: [])
+                }
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -1744,12 +1821,7 @@ private struct AgentsExpanded: View {
             state.moveSelection(offset)
             return
         }
-        let ids = state.pending.map(\.id) + state.resolved.map(\.id)
-        guard !ids.isEmpty else { return }
-        let current = state.selectedResolved?.id ?? state.selectedRequest?.id
-        let index = current.flatMap { ids.firstIndex(of: $0) } ?? (offset > 0 ? -1 : ids.count)
-        state.selectedRequestID = ids[min(max(index + offset, 0), ids.count - 1)]
-        state.optionCursor = nil
+        state.moveRequest(offset)
     }
 
     @ViewBuilder
@@ -1778,16 +1850,17 @@ private struct AgentsExpanded: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        LazyVStack(spacing: 3) {
                             ForEach(state.sessions) { session in
                                 RequestRow(agent: session.agent,
                                            title: session.displayTitle, status: phase(of: session).label,
                                            statusColor: phase(of: session) == .waiting ? Theme.amber
                                                : phase(of: session) == .working ? Theme.blue : Theme.dim,
-                                           meta: [session.project, relativeTime(session.updatedAt)]
-                                               .joined(separator: " · "),
+                                           meta: relativeTime(session.updatedAt),
                                            selected: state.selectedSession?.id == session.id,
-                                           pulsing: phase(of: session) == .working) {
+                                           pulsing: phase(of: session) == .working,
+                                           detail: [session.project, session.lastLine]
+                                               .filter { !$0.isEmpty }.joined(separator: " · ")) {
                                     state.selectedSessionID = session.id
                                 }
                                 .id(session.id)
@@ -1817,11 +1890,11 @@ private struct AgentsExpanded: View {
     @ViewBuilder
     private var sessionDetail: some View {
         if let session = state.selectedSession {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    AgentAvatar(name: session.agent, size: 34)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(session.displayTitle).font(Theme.ui(16, .semibold)).foregroundStyle(Color.white).lineLimit(1)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    AgentAvatar(name: session.agent, size: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(session.displayTitle).font(Theme.ui(13, .semibold)).foregroundStyle(Color.white).lineLimit(1)
                         Text([session.agent, session.host, session.cwd.isEmpty ? nil
                               : (session.cwd as NSString).abbreviatingWithTildeInPath]
                             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
@@ -1844,7 +1917,7 @@ private struct AgentsExpanded: View {
                             Text("Answer").foregroundStyle(Theme.blue)
                         }
                         .font(Theme.ui(12))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.amber.opacity(0.1)))
                         .contentShape(Rectangle())
                     }
@@ -1862,7 +1935,7 @@ private struct AgentsExpanded: View {
     private func transcript(_ session: AgentSession) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if session.timeline.isEmpty {
                         Text("Messages appear as the agent works.").font(Theme.ui(12)).foregroundStyle(Theme.faint)
                     }
@@ -1896,18 +1969,18 @@ private struct AgentsExpanded: View {
             HStack {
                 Spacer(minLength: 80)
                 Text(item.text)
-                    .font(Theme.ui(13))
+                    .font(Theme.ui(12))
                     .foregroundStyle(Color.white)
                     .lineLimit(12)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.14)))
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.14)))
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
         case .assistant:
             Text(markdown(item.text))
-                .font(Theme.ui(13))
+                .font(Theme.ui(12))
                 .foregroundStyle(Color.white.opacity(0.9))
-                .lineSpacing(2)
+                .lineSpacing(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .tool:
             Label {
@@ -2263,6 +2336,9 @@ final class AgentsPlugin {
                                         ["id": "input", "key": "2", "modifiers": ["command"], "title": "Needs input"],
                                         ["id": "up", "key": "up", "modifiers": [String](), "title": "Previous session"],
                                         ["id": "down", "key": "down", "modifiers": [String](), "title": "Next session"],
+                                        ["id": "left", "key": "left", "modifiers": [String](), "title": "Previous choice"],
+                                        ["id": "right", "key": "right", "modifiers": [String](), "title": "Next choice"],
+                                        ["id": "mode", "key": "tab", "modifiers": [String](), "title": "Sessions / Needs input"],
                                         ["id": "open", "key": "return", "modifiers": [String](), "title": "Open session"]]]]])
     }
 
@@ -2310,6 +2386,9 @@ final class AgentsPlugin {
         case "tab.shortcut:agents:input": state.setMode(.needsInput)
         case "tab.shortcut:agents:up": state.moveHighlight(-1)
         case "tab.shortcut:agents:down": state.moveHighlight(1)
+        case "tab.shortcut:agents:mode": state.toggleMode()
+        case "tab.shortcut:agents:left": state.moveHighlightAcross(-1)
+        case "tab.shortcut:agents:right": state.moveHighlightAcross(1)
         case "tab.shortcut:agents:open":
             if let session = state.activateHighlight() { expand(session: session) }
         case testPrefix + "server-off": state.setServerEnabled(false)
