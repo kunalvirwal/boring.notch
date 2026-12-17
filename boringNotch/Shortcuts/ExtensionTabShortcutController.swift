@@ -97,7 +97,12 @@ final class ExtensionTabShortcutController {
         // Typing in a notch text field keeps the standard editing keys.
         if let selector = Self.textSelector(for: entry.shortcut), let textView = editingTextView() {
             textView.window?.makeFirstResponder(textView)
-            NSApp.sendAction(selector, to: textView, from: nil)
+            if textView.responds(to: selector), [#selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)),
+                                                  #selector(NSResponder.insertNewline(_:))].contains(selector) {
+                textView.doCommand(by: selector)
+            } else {
+                NSApp.sendAction(selector, to: textView, from: nil)
+            }
             return true
         }
         isHandlingPress = true
@@ -130,6 +135,14 @@ final class ExtensionTabShortcutController {
     }
 
     private static func textSelector(for shortcut: ExtensionTabShortcut) -> Selector? {
+        if shortcut.modifiers.isEmpty {
+            switch shortcut.key {
+            case "up": return #selector(NSResponder.moveUp(_:))
+            case "down": return #selector(NSResponder.moveDown(_:))
+            case "return": return #selector(NSResponder.insertNewline(_:))
+            default: return nil
+            }
+        }
         guard shortcut.modifiers == [.command] else { return nil }
         switch shortcut.key {
         case "c": return #selector(NSText.copy(_:))
@@ -156,5 +169,6 @@ final class ExtensionTabShortcutController {
         "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
         "y": kVK_ANSI_Y, "z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
         "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+        "up": kVK_UpArrow, "down": kVK_DownArrow, "return": kVK_Return,
     ]
 }

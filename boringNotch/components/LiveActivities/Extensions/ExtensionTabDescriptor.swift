@@ -140,14 +140,16 @@ struct ExtensionTabDescriptor: Decodable, Equatable {
 
 /// A key a tab handles while it is showing in an open notch, such as ⌘C to
 /// clear. The host registers it only then, and tells the extension with the
-/// event `tab.shortcut:<tab id>:<shortcut id>`. Only letters and digits, with
-/// ⌘ or ⌃, are accepted, so a tab can't capture plain typing or system keys.
+/// event `tab.shortcut:<tab id>:<shortcut id>`. Letters and digits need ⌘ or
+/// ⌃, so a tab can't capture plain typing. The navigation keys up, down and
+/// return may be used alone, for moving through a list in the open notch.
 struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
     enum Modifier: String, Decodable, Hashable, Sendable, CaseIterable {
         case command, shift, option, control
     }
 
-    static let maximumCount = 4
+    static let maximumCount = 6
+    static let navigationKeys: Set<String> = ["up", "down", "return"]
 
     let id: String
     let key: String
@@ -178,8 +180,9 @@ struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
     var isValid: Bool {
         id.utf8.count <= 64
             && id.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"#, options: .regularExpression) != nil
-            && key.count == 1 && key.range(of: #"\A[a-z0-9]\z"#, options: .regularExpression) != nil
-            && (modifiers.contains(.command) || modifiers.contains(.control))
+            && (Self.navigationKeys.contains(key)
+                || (key.count == 1 && key.range(of: #"\A[a-z0-9]\z"#, options: .regularExpression) != nil
+                    && (modifiers.contains(.command) || modifiers.contains(.control))))
             && (title.map { $0.utf8.count <= 64 && $0.rangeOfCharacter(from: .controlCharacters) == nil } ?? true)
     }
 
@@ -207,7 +210,12 @@ struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
         if modifiers.contains(.option) { text += "⌥" }
         if modifiers.contains(.shift) { text += "⇧" }
         if modifiers.contains(.command) { text += "⌘" }
-        return text + key.uppercased()
+        switch key {
+        case "up": return text + "↑"
+        case "down": return text + "↓"
+        case "return": return text + "↩"
+        default: return text + key.uppercased()
+        }
     }
 }
 

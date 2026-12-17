@@ -314,6 +314,8 @@ final class AgentsState: ObservableObject {
     @Published private(set) var pending: [PendingAction] = []
     @Published private(set) var notices: [AgentNotice] = []
     @Published var selectedSessionID: String?
+    /// The row the arrow keys are on in the notch tab.
+    @Published var highlightedSessionID: String?
     @Published var serverStatus = "Starting…"
     @Published var isListening = false
     @Published private(set) var serverEnabled = AgentsDefaults.enabled
@@ -353,6 +355,19 @@ final class AgentsState: ObservableObject {
     }
 
     var workingCount: Int { sessions.filter { $0.phase == .working }.count }
+
+    /// Moves `current` through the session list, stopping at either end.
+    func step(from current: String?, by offset: Int) -> String? {
+        guard !sessions.isEmpty else { return nil }
+        guard let current, let index = sessions.firstIndex(where: { $0.id == current }) else {
+            return offset > 0 ? sessions.first?.id : sessions.last?.id
+        }
+        return sessions[min(max(index + offset, 0), sessions.count - 1)].id
+    }
+
+    func moveHighlight(_ offset: Int) { highlightedSessionID = step(from: highlightedSessionID, by: offset) }
+
+    func moveSelection(_ offset: Int) { selectedSessionID = step(from: selectedSession?.id, by: offset) }
 
     private func withSession(_ id: String, cwd: String, now: Date, _ change: (inout AgentSession) -> Void) {
         if let index = sessions.firstIndex(where: { $0.id == id }) {
@@ -1055,12 +1070,18 @@ private struct AgentsTab: View {
             if state.sessions.isEmpty {
                 empty
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(state.sessions) { session in row(session) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(state.sessions) { session in row(session).id(session.id) }
+                        }
+                    }
+                    .scrollIndicators(.never)
+                    .onChange(of: state.highlightedSessionID) { _, id in
+                        guard let id else { return }
+                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
-                .scrollIndicators(.never)
             }
         }
         .padding(compact ? 10 : 12)
@@ -1130,6 +1151,8 @@ private struct AgentsTab: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func highlighted(_ session: AgentSession) -> Bool { state.highlightedSessionID == session.id }
+
     private func row(_ session: AgentSession) -> some View {
         Button { expand(session.id) } label: {
             HStack(spacing: 8) {
@@ -1145,11 +1168,14 @@ private struct AgentsTab: View {
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, compact ? 4 : 5)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.05)))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(highlighted(session) ? 0.13 : 0.05)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.white.opacity(highlighted(session) ? 0.25 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open this conversation")
+        .help("Open this conversation (↑↓ to choose, ↩ to open)")
     }
 }
 
@@ -1166,6 +1192,16 @@ private struct AgentsExpanded: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(.white)
+        .background {
+            // ↑ and ↓ switch sessions; the panel holds the keyboard while open.
+            Group {
+                Button("Previous session") { state.moveSelection(-1) }.keyboardShortcut(.upArrow, modifiers: [])
+                Button("Next session") { state.moveSelection(1) }.keyboardShortcut(.downArrow, modifiers: [])
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 
     // Sidebar
@@ -1174,6 +1210,7 @@ private struct AgentsExpanded: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Sessions").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+                Text("↑↓").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.3))
                 Spacer()
                 if state.sessions.contains(where: { $0.phase == .ended }) {
                     Button("Clear ended") { state.clearEnded() }
@@ -1186,12 +1223,18 @@ private struct AgentsExpanded: View {
                     .padding(.horizontal, 6)
                 Spacer()
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(state.sessions) { session in sidebarRow(session) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 3) {
+                            ForEach(state.sessions) { session in sidebarRow(session).id(session.id) }
+                        }
+                    }
+                    .scrollIndicators(.never)
+                    .onChange(of: state.selectedSessionID) { _, id in
+                        guard let id else { return }
+                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
-                .scrollIndicators(.never)
             }
         }
         .padding(.trailing, 10)
@@ -1672,8 +1715,10 @@ final class AgentsPlugin {
     func tabSnapshot() -> UnsafePointer<CChar>? {
         encode(["tabs": [["id": "agents", "title": "Agents", "symbol": "sparkles",
                           "presentations": ["regular", "compact", "expanded"],
-                          "shortcuts": [["id": "expand", "key": "e", "modifiers": ["command"],
-                                         "title": "Open conversations"]]]]])
+                          "shortcuts": [["id": "expand", "key": "e", "modifiers": ["command"], "title": "Open conversations"],
+                                        ["id": "up", "key": "up", "modifiers": [String](), "title": "Previous session"],
+                                        ["id": "down", "key": "down", "modifiers": [String](), "title": "Next session"],
+                                        ["id": "open", "key": "return", "modifiers": [String](), "title": "Open session"]]]]])
     }
 
     private func encode(_ value: [String: Any]) -> UnsafePointer<CChar>? {
@@ -1715,7 +1760,11 @@ final class AgentsPlugin {
         let testPrefix = "dev.kunalvirwal.notch-agents.test."
         switch name {
         case "wake", "session-active": state.refreshNotices()
-        case "tab.shortcut:agents:expand": expand(session: nil)
+        case "tab.shortcut:agents:expand": expand(session: state.highlightedSessionID)
+        case "tab.shortcut:agents:up": state.moveHighlight(-1)
+        case "tab.shortcut:agents:down": state.moveHighlight(1)
+        case "tab.shortcut:agents:open":
+            if let session = state.highlightedSessionID ?? state.sessions.first?.id { expand(session: session) }
         case testPrefix + "server-off": state.setServerEnabled(false)
         case testPrefix + "server-on": state.setServerEnabled(true)
         default:

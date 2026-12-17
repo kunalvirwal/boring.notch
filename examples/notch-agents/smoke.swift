@@ -59,7 +59,7 @@ struct AgentsSmoke {
         // Tabs: regular, compact and the drop-down; ⌘E opens it.
         let tabs = try runtime.tabSnapshot()
         try require(tabs.tabs.first?.supports(.expanded) == true && tabs.tabs.first?.supports(.compact) == true, "tab offers expanded")
-        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E"], "tab declares ⌘E")
+        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E", "↑", "↓", "↩"], "tab declares ⌘E and arrow keys")
         runtime.send(event: "tab.shortcut:agents:expand")
         try settleRunLoop()
         try require(SmokeLog.commands.contains("tab.expand:agents=1"), "⌘E asks the host to expand")
@@ -163,6 +163,14 @@ struct AgentsSmoke {
         try require(waitFor { (try? runtime.activitySnapshot().activities.map(\.id)) == ["done-" + session] }, "Done alert after Stop")
         try require(try runtime.activitySnapshot().activities.first?.expiresAt != nil, "Done alert expires")
         try render(runtime, id: "done-" + session, to: renders.appendingPathComponent("8-done.png"))
+
+        // Arrow keys move through the sessions; Return opens the highlighted one.
+        SmokeLog.commands.removeAll()
+        runtime.send(event: "tab.shortcut:agents:down")
+        runtime.send(event: "tab.shortcut:agents:down")
+        runtime.send(event: "tab.shortcut:agents:open")
+        try settleRunLoop()
+        try require(SmokeLog.commands.contains("tab.expand:agents=1"), "↓ then ↩ opens the highlighted session")
         try renderTab(runtime, .compact, CGSize(width: 336, height: 132), renders.appendingPathComponent("9-tab-compact.png"))
         try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("10-expanded-done.png"))
 

@@ -23,14 +23,16 @@ final class ExtensionTabDescriptorTests: XCTestCase {
             ["id": "refresh", "key": "r", "modifiers": ["command", "shift"]],
             ["id": "a", "key": "1", "modifiers": ["control"]],
             ["id": "b", "key": "2", "modifiers": ["control"]],
-            ["id": "c", "key": "3", "modifiers": ["control"]],             // over the limit of four
+            ["id": "c", "key": "3", "modifiers": ["control"]],
+            ["id": "d", "key": "4", "modifiers": ["control"]],
+            ["id": "e", "key": "5", "modifiers": ["control"]],             // over the limit of six
         ]
         let json = try JSONSerialization.data(withJSONObject: ["tabs": [["id": "inbox", "title": "Inbox", "symbol": "bell",
                                                                          "shortcuts": shortcuts]]])
         let snapshot = try JSONDecoder().decode(ExtensionTabSnapshot.self, from: json)
         try snapshot.validate()
         let parsed = snapshot.tabs[0].shortcuts
-        XCTAssertEqual(parsed.map(\.id), ["clear", "refresh", "a", "b"])
+        XCTAssertEqual(parsed.map(\.id), ["clear", "refresh", "a", "b", "c", "d"])
         XCTAssertEqual(parsed[0].key, "c")
         XCTAssertEqual(parsed[0].displayString, "⌘C")
         XCTAssertEqual(parsed[1].displayString, "⇧⌘R")
@@ -47,6 +49,20 @@ final class ExtensionTabDescriptorTests: XCTestCase {
                                                 contentSize: CGSize(width: 790, height: 500)).isValid)
         XCTAssertFalse(ExtensionTabLayoutContext(presentation: .expanded, displayID: nil,
                                                  contentSize: CGSize(width: 5_000, height: 500)).isValid)
+    }
+
+    @MainActor
+    func testNavigationKeysNeedNoModifier() throws {
+        let shortcuts: [Any] = [["id": "up", "key": "up", "modifiers": []],
+                                ["id": "down", "key": "down", "modifiers": []],
+                                ["id": "open", "key": "return", "modifiers": []],
+                                ["id": "letter", "key": "j", "modifiers": []],   // plain letters stay refused
+                                ["id": "home", "key": "home", "modifiers": []]]  // not a navigation key
+        let json = try JSONSerialization.data(withJSONObject: ["tabs": [["id": "agents", "title": "Agents", "symbol": "bell",
+                                                                         "shortcuts": shortcuts]]])
+        let parsed = try JSONDecoder().decode(ExtensionTabSnapshot.self, from: json).tabs[0].shortcuts
+        XCTAssertEqual(parsed.map(\.id), ["up", "down", "open"])
+        XCTAssertEqual(parsed.map(\.displayString), ["↑", "↓", "↩"])
     }
 
     @MainActor
