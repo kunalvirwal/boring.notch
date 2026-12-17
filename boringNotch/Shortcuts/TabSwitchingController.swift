@@ -42,6 +42,10 @@ final class TabSwitchingController {
 
     var isAnyNotchOpen: Bool { openModels.values.contains { $0.model?.notchState == .open } }
 
+    func closeOpenNotches() {
+        openModels.values.compactMap(\.model).filter { $0.notchState == .open }.forEach { $0.close() }
+    }
+
     func notchStateChanged(_ model: BoringViewModel) {
         let key = ObjectIdentifier(model)
         if model.notchState == .open {

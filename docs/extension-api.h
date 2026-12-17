@@ -102,6 +102,10 @@ void *bn_extension_activity_view_v1(void *instance, const char *activity_id,
  * command or control. Registered only while a notch is open on the tab; a press
  * arrives as the event "tab.shortcut:<tab id>:<shortcut id>". Invalid entries
  * are dropped without removing the tab.
+ * presentations may include "expanded": command(context, "tab.expand:<tab id>", 1)
+ * opens a large drop-down panel (0 closes it), only in response to a user click,
+ * key press or tab shortcut. It renders through tab_view_v2 with presentation
+ * "expanded" and contentSize up to 1600x1200.
  * Optional presentations is a nonempty, unique array of "regular"/"compact".
  * Omitting it means ["regular"], preserving existing bundles. Compact support
  * requires both explicit declaration and tab_view_v2 below; it is never inferred

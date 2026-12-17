@@ -37,6 +37,18 @@ final class ExtensionTabDescriptorTests: XCTestCase {
         XCTAssertEqual(parsed[0].eventName(tabID: "inbox"), "tab.shortcut:inbox:clear")
     }
 
+    func testExpandedPresentationIsOptInAndBounded() throws {
+        let json = Data(#"{"tabs":[{"id":"agents","title":"Agents","symbol":"sparkles","presentations":["regular","expanded"]}]}"#.utf8)
+        let snapshot = try JSONDecoder().decode(ExtensionTabSnapshot.self, from: json)
+        try snapshot.validate()
+        XCTAssertTrue(snapshot.tabs[0].supports(.expanded))
+        XCTAssertFalse(ExtensionTabDescriptor(id: "inbox", title: "Inbox", symbol: "bell").supports(.expanded))
+        XCTAssertTrue(ExtensionTabLayoutContext(presentation: .expanded, displayID: nil,
+                                                contentSize: CGSize(width: 790, height: 500)).isValid)
+        XCTAssertFalse(ExtensionTabLayoutContext(presentation: .expanded, displayID: nil,
+                                                 contentSize: CGSize(width: 5_000, height: 500)).isValid)
+    }
+
     @MainActor
     func testMalformedShortcutListKeepsTheTab() throws {
         for value: Any in [NSNull(), "⌘C", 7, ["id": "clear"]] {

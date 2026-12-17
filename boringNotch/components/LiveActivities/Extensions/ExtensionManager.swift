@@ -148,6 +148,16 @@ final class ExtensionManager: ObservableObject {
                     manager.setActive(value > 0, for: productID)
                     return
                 }
+                if name.hasPrefix("tab.expand:") {
+                    let tabID = String(name.dropFirst("tab.expand:".count))
+                    let event = NSApp.currentEvent
+                    let fromClick = event.map { [.leftMouseDown, .leftMouseUp, .keyDown].contains($0.type)
+                        && $0.window.map { $0.windowNumber > 0 } == true } ?? false
+                    ExtensionExpandedPanel.shared.handleCommand(
+                        providerID: productID, tabID: tabID, expand: value > 0,
+                        isUserInitiated: fromClick || ExtensionTabShortcutController.shared.isHandlingPress)
+                    return
+                }
                 let music = MusicManager.shared
                 switch name {
                 case "media.toggle": music.playPause()
@@ -354,6 +364,7 @@ final class ExtensionManager: ObservableObject {
     }
 
     private func reconcileTabs(for id: String) {
+        defer { ExtensionExpandedPanel.shared.providerChanged() }
         guard let runtime = runtimes[id] else { return }
         do {
             let snapshot = try runtime.tabSnapshot()

@@ -1,0 +1,65 @@
+#!/bin/bash
+# Builds the Notch Agents extension into dist/: a .bnplugin bundle and a ZIP
+# to install from Boring Notch's Settings → Extensions.
+#
+# Signing: set BN_SIGN_IDENTITY to a code-signing identity (name or SHA-1),
+# for example your "Apple Development" certificate, for a host built with
+# BN_TRUSTED_EXTENSION_TEAM_IDS. Without it the bundle is ad-hoc signed, which
+# Debug hosts (BN_ALLOW_DEVELOPMENT_EXTENSIONS=1) and BN_LOCAL_ADHOC_EXTENSIONS
+# Release hosts accept.
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+output="${1:-dist}"
+mkdir -p "$output"
+output="$(cd "$output" && pwd)"
+staging="$(mktemp -d "$output/.agents-build.XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+
+identifier="dev.kunalvirwal.notch-agents"
+version="1.0.0"
+bundle_name="$identifier.bnplugin"
+bundle="$staging/$bundle_name"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+sdk="$(xcrun --sdk macosx --show-sdk-path)"
+
+# Build both architectures so the bundle loads on Apple silicon and Intel hosts.
+for arch in arm64 x86_64; do
+  xcrun swiftc -swift-version 5 -strict-concurrency=complete -O -emit-library \
+    -module-name NotchAgents -sdk "$sdk" -target "$arch-apple-macos14.0" \
+    NotchAgents.swift ../shared/LocalHTTPServer.swift -o "$staging/NotchAgents-$arch"
+done
+lipo -create "$staging/NotchAgents-arm64" "$staging/NotchAgents-x86_64" \
+  -output "$bundle/Contents/MacOS/NotchAgents"
+
+python3 - "$bundle" "$identifier" "$version" <<'PY'
+import json, plistlib, sys
+from pathlib import Path
+bundle, identifier, version = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+(bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+    'CFBundleIdentifier': identifier, 'CFBundleName': 'Notch Agents',
+    'CFBundleExecutable': 'NotchAgents', 'CFBundlePackageType': 'BNDL',
+    'CFBundleShortVersionString': version, 'CFBundleVersion': '1',
+    'LSMinimumSystemVersion': '14.0'
+}))
+(bundle / 'Contents/Resources/manifest.json').write_text(json.dumps({
+    'id': identifier, 'name': 'Notch Agents', 'version': version,
+    'apiVersion': 1, 'activation': 'always', 'capabilities': ['liveActivities', 'tabs']
+}, indent=2) + '\n')
+PY
+
+identity="${BN_SIGN_IDENTITY:--}"
+if [[ "$identity" == "-" ]]; then
+  codesign --force --sign - "$bundle"
+else
+  codesign --force --options runtime --sign "$identity" "$bundle"
+fi
+codesign --verify --strict --all-architectures "$bundle"
+
+ditto -c -k --keepParent "$bundle" "$staging/NotchAgents.zip"
+rm -rf "$output/$bundle_name"
+mv "$bundle" "$output/$bundle_name"
+mv -f "$staging/NotchAgents.zip" "$output/NotchAgents.zip"
+printf 'Built %s (%s)\n' "$output/$bundle_name" "$([[ "$identity" == "-" ]] && echo ad-hoc || echo "$identity")"
+printf 'ZIP: %s\n' "$output/NotchAgents.zip"

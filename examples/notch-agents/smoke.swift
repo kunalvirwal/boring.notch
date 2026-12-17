@@ -1,0 +1,404 @@
+// Loads the built bundle through the host's real ExtensionRuntime, drives it
+// with the real notch-agents-hook script the way Claude Code would, presses
+// the notch's buttons through test events, and renders images for review.
+
+import AppKit
+import Foundation
+import SwiftUI
+
+private enum SmokeFailure: Error { case failed(String) }
+
+private let smokePort: UInt16 = 47_992
+private let smokeToken = String(repeating: "f00dcafe", count: 8)
+private let defaultsPrefix = "dev.kunalvirwal.notch-agents."
+private let test = "dev.kunalvirwal.notch-agents.test."
+
+@main
+struct AgentsSmoke {
+    @MainActor
+    static func main() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        guard CommandLine.arguments.count == 4 else { throw SmokeFailure.failed("usage: smoke <bundle> <hook> <render-dir>") }
+        let bundle = URL(fileURLWithPath: CommandLine.arguments[1])
+        let hook = CommandLine.arguments[2]
+        let renders = URL(fileURLWithPath: CommandLine.arguments[3])
+        try FileManager.default.createDirectory(at: renders, withIntermediateDirectories: true)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("agents-smoke-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+
+        let defaults = UserDefaults.standard
+        let keys = ["port", "token", "enabled", "waitSeconds", "showWorking", "notifyOnFinish"]
+        keys.forEach { defaults.removeObject(forKey: defaultsPrefix + $0) }
+        defaults.set(Int(smokePort), forKey: defaultsPrefix + "port")
+        defaults.set(smokeToken, forKey: defaultsPrefix + "token")
+        defer {
+            keys.forEach { defaults.removeObject(forKey: defaultsPrefix + $0) }
+            try? FileManager.default.removeItem(at: scratch)
+        }
+
+        let runtime = try ExtensionRuntime(url: bundle) { _, name, value in
+            guard let name else { return }
+            let text = String(cString: name)
+            MainActor.assumeIsolated { SmokeLog.commands.append(value > 0 ? text + "=1" : text) }
+        }
+        try require(runtime.manifest.capabilities == ["liveActivities", "tabs"], "manifest capabilities")
+        runtime.send(snapshot: Data("{}".utf8))
+        try require(waitFor { (try? http("GET", "/health").status) == 200 }, "server starts listening on its own port")
+
+        // Request hygiene.
+        try require(try http("POST", "/event", body: "{}", token: nil).status == 401, "no token rejected")
+        try require(try http("POST", "/event", body: "{}", token: "nope").status == 401, "wrong token rejected")
+        try require(try http("POST", "/event", body: "{}", extra: "Origin: https://evil.example\r\n").status == 403, "browser rejected")
+        try require(try http("POST", "/event", body: "{}", host: "evil.example").status == 403, "foreign Host rejected")
+        try require(try http("GET", "/event").status == 405, "GET rejected")
+        try require(try http("POST", "/event", body: "[]").status == 400, "non-object rejected")
+        try require(try http("POST", "/event", body: #"{"event":"Stop","session_id":"bad id!"}"#).status == 400, "bad session id")
+        try require(try http("POST", "/request", body: #"{"session_id":"s1","kind":"other"}"#).status == 400, "bad request kind")
+        try require(try http("POST", "/wait", body: #"{"id":"r-none"}"#).status == 404, "unknown wait id")
+
+        // Tabs: regular, compact and the drop-down; ⌘E opens it.
+        let tabs = try runtime.tabSnapshot()
+        try require(tabs.tabs.first?.supports(.expanded) == true && tabs.tabs.first?.supports(.compact) == true, "tab offers expanded")
+        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E"], "tab declares ⌘E")
+        runtime.send(event: "tab.shortcut:agents:expand")
+        try settleRunLoop()
+        try require(SmokeLog.commands.contains("tab.expand:agents=1"), "⌘E asks the host to expand")
+
+        // A transcript like Claude Code's, read by the real hook.
+        let session = "5e55-1on"
+        let transcript = scratch.appendingPathComponent("t.jsonl")
+        let lines: [[String: Any]] = [
+            ["type": "custom-title", "customTitle": "Fix the login bug", "sessionId": session],
+            ["type": "user", "uuid": "u1", "timestamp": "2026-12-17T10:00:00.000Z",
+             "message": ["role": "user", "content": "The login button does nothing on Safari"]],
+            ["type": "user", "uuid": "u0", "timestamp": "2026-12-17T10:00:00.500Z", "isMeta": true,
+             "message": ["role": "user", "content": "<system-reminder>hidden</system-reminder>"]],
+            ["type": "assistant", "uuid": "a1", "timestamp": "2026-12-17T10:00:05.000Z",
+             "message": ["role": "assistant", "content": [["type": "text", "text": "Looking at **LoginForm.tsx** first."],
+                                                           ["type": "tool_use", "id": "t1", "name": "Read",
+                                                            "input": ["file_path": "/repo/src/LoginForm.tsx"]]]]],
+            ["type": "assistant", "uuid": "a2", "timestamp": "2026-12-17T10:00:09.000Z", "isSidechain": true,
+             "message": ["role": "assistant", "content": [["type": "text", "text": "subagent chatter"]]]],
+        ]
+        try lines.map { String(data: try JSONSerialization.data(withJSONObject: $0), encoding: .utf8)! }
+            .joined(separator: "\n").write(to: transcript, atomically: true, encoding: .utf8)
+        func event(_ name: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+            ["hook_event_name": name, "session_id": session, "cwd": "/Users/me/code/webapp",
+             "transcript_path": transcript.path].merging(extra) { $1 }
+        }
+
+        try require(try runHook(hook, event("SessionStart", ["source": "startup"])).status == 0, "hook reports SessionStart")
+        try settleRunLoop()
+        try require(try runHook(hook, event("UserPromptSubmit", ["prompt": "Fix it please"])).output.isEmpty,
+                    "reporting hooks print nothing")
+        try require(waitFor { (try? runtime.activitySnapshot().activities.map(\.id)) == ["working"] }, "working alert while Claude works")
+        try render(runtime, id: "working", to: renders.appendingPathComponent("1-working.png"))
+
+        // A permission request, answered Allow in the notch.
+        let bash: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "npm test -- --watch=false",
+                                                                     "description": "Run the test suite"]]
+        var process = try startHook(hook, event("PermissionRequest", bash), wait: true)
+        guard let allowID = waitForPending(runtime) else { throw SmokeFailure.failed("permission shows in the notch") }
+        print("ok  permission request shows in the notch")
+        try require(try runtime.activitySnapshot().activities.first(where: { $0.id == "act-" + allowID })?.relevance == .timeSensitive,
+                    "needs-you alert is time-sensitive")
+        try render(runtime, id: "act-" + allowID, to: renders.appendingPathComponent("2-approve.png"))
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("3-tab-approve.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("4-expanded-approve.png"))
+        runtime.send(event: test + "decide:\(allowID):allow")
+        var result = try finish(process)
+        try require(json(result)?["hookSpecificOutput"].flatMap { ($0 as? [String: Any])?["decision"] as? [String: Any] }?["behavior"] as? String == "allow",
+                    "Allow returns behavior allow to Claude")
+
+        // Deny.
+        process = try startHook(hook, event("PermissionRequest", bash), wait: true)
+        guard let denyID = waitForPending(runtime) else { throw SmokeFailure.failed("second request") }
+        runtime.send(event: test + "decide:\(denyID):deny")
+        result = try finish(process)
+        let denied = json(result)?["hookSpecificOutput"].flatMap { ($0 as? [String: Any])?["decision"] as? [String: Any] }
+        try require(denied?["behavior"] as? String == "deny" && (denied?["message"] as? String)?.isEmpty == false,
+                    "Deny returns behavior deny with a message")
+
+        // "Answer in terminal" prints nothing, so Claude asks as usual.
+        process = try startHook(hook, event("PermissionRequest", bash), wait: true)
+        guard let terminalID = waitForPending(runtime) else { throw SmokeFailure.failed("third request") }
+        runtime.send(event: test + "decide:\(terminalID):terminal")
+        result = try finish(process)
+        try require(result.isEmpty, "Answer in terminal leaves the decision to Claude")
+
+        // A question, answered in the notch.
+        let questions: [[String: Any]] = [["question": "Which fix should I apply?", "header": "Approach", "multiSelect": false,
+                                           "options": [["label": "Patch the handler", "description": "Smallest change"],
+                                                       ["label": "Rewrite the form", "description": "Cleaner, bigger diff"]]]]
+        let ask = event("PreToolUse", ["tool_name": "AskUserQuestion", "tool_input": ["questions": questions]])
+        process = try startHook(hook, ask, wait: true)
+        guard let questionID = waitForPending(runtime) else { throw SmokeFailure.failed("question shows in the notch") }
+        print("ok  question shows in the notch")
+        try render(runtime, id: "act-" + questionID, to: renders.appendingPathComponent("5-question.png"))
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("6-tab-question.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("7-expanded-question.png"))
+        runtime.send(event: test + "decide:\(questionID):first")
+        result = try finish(process)
+        let output = json(result)?["hookSpecificOutput"] as? [String: Any]
+        let answers = (output?["updatedInput"] as? [String: Any])?["answers"] as? [String: String]
+        try require(output?["permissionDecision"] as? String == "allow" && answers == ["Which fix should I apply?": "Patch the handler"],
+                    "answer returns updatedInput with answers")
+        try require(((output?["updatedInput"] as? [String: Any])?["questions"] as? [Any])?.count == 1, "original questions kept")
+
+        // The hook giving up (Claude cancelled it) withdraws the request.
+        process = try startHook(hook, event("PermissionRequest", bash), wait: true)
+        guard waitForPending(runtime) != nil else { throw SmokeFailure.failed("fourth request") }
+        process.terminate()
+        _ = try? finish(process)
+        try require(waitFor { (try? runtime.activitySnapshot().activities.contains { $0.id.hasPrefix("act-") }) == false },
+                    "a cancelled hook withdraws its request")
+
+        // Asking-the-user questions never go through PermissionRequest.
+        result = try runHook(hook, event("PermissionRequest", ["tool_name": "AskUserQuestion", "tool_input": [:]]), wait: true).output
+        try require(result.isEmpty, "PermissionRequest for AskUserQuestion is left alone")
+
+        // Claude finishes: a short Done alert, and its reply in the conversation.
+        try require(try runHook(hook, event("Stop", ["last_assistant_message": "Fixed: the handler was never bound on Safari."])).status == 0,
+                    "hook reports Stop")
+        try require(waitFor { (try? runtime.activitySnapshot().activities.map(\.id)) == ["done-" + session] }, "Done alert after Stop")
+        try require(try runtime.activitySnapshot().activities.first?.expiresAt != nil, "Done alert expires")
+        try render(runtime, id: "done-" + session, to: renders.appendingPathComponent("8-done.png"))
+        try renderTab(runtime, .compact, CGSize(width: 336, height: 132), renders.appendingPathComponent("9-tab-compact.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("10-expanded-done.png"))
+
+        // Without Boring Notch, the hook steps aside at once.
+        let started = Date()
+        let offline = try runHook(hook, event("PermissionRequest", bash), wait: true, port: 1)
+        try require(offline.output.isEmpty && offline.status == 0 && Date().timeIntervalSince(started) < 5,
+                    "unreachable notch leaves Claude to ask as usual")
+
+        // Turning Agents off stops the server and hands decisions back.
+        runtime.send(event: test + "server-off")
+        try require(waitFor { (try? http("GET", "/health")) == nil }, "switch off closes the port")
+        runtime.send(event: test + "server-on")
+        try require(waitFor { (try? http("GET", "/health").status) == 200 }, "switch on reopens the port")
+
+        // Stopping the extension closes the port.
+        try require(runtime.settingsController() != nil, "settings controller")
+        if let settings = runtime.settingsController() {
+            try capture(settings.view, size: CGSize(width: 460, height: 640), to: renders.appendingPathComponent("11-settings.png"),
+                        background: NSColor(calibratedWhite: 0.17, alpha: 1))
+        }
+        print("Notch agents smoke test passed. Renders: \(renders.path)")
+    }
+
+    // MARK: Hook processes
+
+    @MainActor
+    static func startHook(_ hook: String, _ event: [String: Any], wait: Bool, port: UInt16 = smokePort) throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-I", hook] + (wait ? ["--wait"] : [])
+        process.environment = ["NOTCH_AGENTS_TOKEN": smokeToken, "NOTCH_AGENTS_PORT": String(port),
+                               "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        input.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: event))
+        try input.fileHandleForWriting.close()
+        return process
+    }
+
+    @MainActor
+    static func finish(_ process: Process) throws -> String {
+        let deadline = Date(timeIntervalSinceNow: 20)
+        while process.isRunning, Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        guard !process.isRunning else { process.terminate(); throw SmokeFailure.failed("hook did not finish") }
+        let data = (process.standardOutput as? Pipe)?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    @MainActor
+    static func runHook(_ hook: String, _ event: [String: Any], wait: Bool = false,
+                        port: UInt16 = smokePort) throws -> (status: Int32, output: String) {
+        let process = try startHook(hook, event, wait: wait, port: port)
+        let output = try finish(process)
+        return (process.terminationStatus, output)
+    }
+
+    @MainActor
+    static func waitForPending(_ runtime: ExtensionRuntime) -> String? {
+        var found: String?
+        _ = waitFor {
+            found = (try? runtime.activitySnapshot().activities.first { $0.id.hasPrefix("act-") })?.map { String($0.id.dropFirst(4)) }
+            return found != nil
+        }
+        return found
+    }
+
+    static func json(_ text: String) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+    }
+
+    @MainActor
+    static func renderTab(_ runtime: ExtensionRuntime, _ presentation: ExtensionTabPresentation, _ size: CGSize, _ url: URL) throws {
+        guard let tab = runtime.tabController(id: "agents", context: ExtensionTabLayoutContext(
+            presentation: presentation, displayID: nil, contentSize: size)) else {
+            throw SmokeFailure.failed("\(presentation) tab controller")
+        }
+        try capture(tab.view, size: size, to: url)
+    }
+
+    @MainActor
+    static func render(_ runtime: ExtensionRuntime, id: String, to url: URL) throws {
+        guard let descriptor = try runtime.activitySnapshot().activities.first(where: { $0.id == id }) else {
+            throw SmokeFailure.failed("no activity \(id) to render")
+        }
+        let activity = ExtensionNotchActivity(value: descriptor, runtime: runtime)
+        let view = NSHostingView(rootView: SmokeNotch(activity: activity)
+            .frame(width: 640, height: 60).background(Color(white: 0.85)))
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 640, height: 60),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.8))
+        try capture(view, size: CGSize(width: 640, height: 60), to: url)
+    }
+
+    static func capture(_ content: NSView, size: CGSize, to url: URL, background: NSColor = .black) throws {
+        var view = content
+        if content.window == nil {
+            // Tabs draw on the notch's black background in dark mode.
+            let container = NSView(frame: NSRect(origin: .zero, size: size))
+            container.wantsLayer = true
+            container.layer?.backgroundColor = background.cgColor
+            container.appearance = NSAppearance(named: .darkAqua)
+            content.frame = container.bounds
+            content.autoresizingMask = [.width, .height]
+            container.addSubview(content)
+            view = container
+        }
+        if view.window == nil {
+            let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.backgroundColor = .black
+            window.contentView = view
+            window.orderBack(nil)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw SmokeFailure.failed("bitmap") }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw SmokeFailure.failed("png") }
+        try data.write(to: url)
+    }
+
+    @MainActor
+    static func settleRunLoop() throws { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)) }
+
+    @MainActor
+    static func waitFor(_ condition: () -> Bool) -> Bool {
+        for _ in 0..<50 {
+            if condition() { return true }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        }
+        return false
+    }
+
+    static func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+        if try !condition() { throw SmokeFailure.failed(message) }
+        print("ok  \(message)")
+    }
+
+    /// Raw HTTP over a POSIX socket on a background thread while the main run
+    /// loop keeps serving the extension. Returns nil-equivalent by throwing.
+    @MainActor
+    static func http(_ method: String, _ path: String, body: String = "", token: String? = smokeToken,
+                     host: String = "127.0.0.1:\(smokePort)", extra: String = "") throws -> (status: Int, json: [String: Any]) {
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nContent-Type: application/json\r\n"
+        if let token { head += "Authorization: Bearer \(token)\r\n" }
+        head += extra + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
+        let request = Data(head.utf8) + Data(body.utf8)
+        let box = ResponseBox()
+        Thread.detachNewThread { box.finish(rawExchange(request)) }
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while !box.isDone, Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        guard let response = box.value, let text = String(data: response, encoding: .utf8),
+              let statusText = text.split(separator: " ").dropFirst().first, let status = Int(statusText) else {
+            throw SmokeFailure.failed("no response for \(method) \(path)")
+        }
+        var json: [String: Any] = [:]
+        if let range = response.range(of: Data("\r\n\r\n".utf8)),
+           let object = try? JSONSerialization.jsonObject(with: response[range.upperBound...]) as? [String: Any] {
+            json = object
+        }
+        return (status, json)
+    }
+}
+
+private final class ResponseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var data: Data?
+    var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+    var value: Data? { lock.lock(); defer { lock.unlock() }; return data }
+    func finish(_ value: Data?) { lock.lock(); data = value; done = true; lock.unlock() }
+}
+
+private func rawExchange(_ request: Data) -> Data? {
+    let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { return nil }
+    defer { close(descriptor) }
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = smokePort.bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let connected = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    guard connected == 0 else { return nil }
+    var sent = 0
+    request.withUnsafeBytes { buffer in
+        while sent < buffer.count {
+            let result = send(descriptor, buffer.baseAddress! + sent, buffer.count - sent, 0)
+            if result <= 0 { break }
+            sent += result
+        }
+    }
+    var response = Data()
+    var chunk = [UInt8](repeating: 0, count: 65_536)
+    while true {
+        let count = recv(descriptor, &chunk, chunk.count, 0)
+        if count <= 0 { break }
+        response.append(chunk, count: count)
+    }
+    return response.isEmpty ? nil : response
+}
+
+@MainActor
+private enum SmokeLog {
+    static var commands: [String] = []
+}
+
+/// The host's real activity layout, centred like a 185-point MacBook notch.
+@MainActor
+private struct SmokeNotch: View {
+    let activity: ExtensionNotchActivity
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        let context = LiveActivityViewContext(displayID: nil, height: 32, maximumSideWidth: 219.5)
+        NotchActivityHost(contentID: activity.descriptor.id, safeAreaWidth: 185, height: 32, maximumWidth: 640,
+                          onWidthChange: { width = $0 }) {
+            activity.leading(context: context)
+        } trailing: {
+            activity.trailing(context: context)
+        }
+        .background(UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12)
+            .fill(.black).frame(width: width + 24, height: 32))
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}

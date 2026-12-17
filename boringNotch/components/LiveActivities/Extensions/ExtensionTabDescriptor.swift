@@ -9,6 +9,15 @@ import ImageIO
 enum ExtensionTabPresentation: String, Codable, Hashable, Sendable {
     case regular
     case compact
+    /// A large panel that drops down from the notch toward the middle of the
+    /// screen. A tab opts in by listing it and opens it with the command
+    /// "tab.expand:<tab id>"; it never appears in the tab strip on its own.
+    case expanded
+}
+
+enum ExtensionExpandedLayout {
+    static let maximumWidth: Double = 1_600
+    static let maximumHeight: Double = 1_200
 }
 
 /// Finite native points proposed by the host, independent of SwiftUI and the
@@ -36,6 +45,9 @@ struct ExtensionTabLayoutContext: Codable, Hashable, Sendable {
             && (presentation != .compact
                 || (contentSize.width <= Double(NotchWorkspaceLayout.compactContentWidth)
                     && contentSize.height <= Double(NotchWorkspaceLayout.compactContentHeight)))
+            && (presentation != .expanded
+                || (contentSize.width <= ExtensionExpandedLayout.maximumWidth
+                    && contentSize.height <= ExtensionExpandedLayout.maximumHeight))
     }
 
     private enum CodingKeys: String, CodingKey { case presentation, displayID, contentSize }

@@ -202,6 +202,10 @@ An optional `iconPNG` field supplies a publisher icon as a base64 string of at m
 
 An optional `shortcuts` array gives the tab keyboard shortcuts, such as ⌘C to clear it:
 
+### Expanded presentation
+
+A tab that lists `"expanded"` in `presentations` can open a large panel that drops down from the notch toward the middle of the screen, for content that needs more room, such as a conversation. Send `command(context, "tab.expand:<tab id>", 1)` to open it and `0` to close it. The host only opens it in response to something the person just did in Boring Notch: a click or key press in a notch window, or one of the tab's own shortcuts. The panel renders your tab through `bn_extension_tab_view_v2` with `presentation` `"expanded"` and a `contentSize` up to 1,600 × 1,200 points (about 790 × 500 on most screens). It takes keyboard input for your text fields and shortcuts without activating Boring Notch, and closes with Esc, its close button or a click outside it. An expanded-only tab never appears in the tab strip, so also list `regular`.
+
 ```json
 "shortcuts": [{"id": "clear", "key": "c", "modifiers": ["command"], "title": "Clear notifications"}]
 ```

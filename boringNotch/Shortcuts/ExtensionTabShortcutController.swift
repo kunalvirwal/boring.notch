@@ -34,6 +34,9 @@ final class ExtensionTabShortcutController {
     private var observations = Set<AnyCancellable>()
     private var isNotchOpen: () -> Bool = { false }
     private var started = false
+    /// True while an extension handles one of these key presses, so it may
+    /// open its expanded panel in response.
+    private(set) var isHandlingPress = false
 
     private init() {}
 
@@ -97,7 +100,9 @@ final class ExtensionTabShortcutController {
             NSApp.sendAction(selector, to: textView, from: nil)
             return true
         }
+        isHandlingPress = true
         entry.tab.source.tabShortcutPressed(entry.shortcut, tabID: entry.tab.id.localID)
+        isHandlingPress = false
         NotchAutoCloseTimer.shared.noteInteraction()
         return true
     }

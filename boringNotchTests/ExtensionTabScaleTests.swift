@@ -118,6 +118,7 @@ private final class ScaleTabFixture {
             switch presentation {
             case .regular: locals = regularLocalIDs
             case .compact: locals = provider % 5 == 0 ? [] : compactLocalIDs
+            case .expanded: locals = []
             case nil: locals = localIDs
             }
             return locals.map { .init(providerID: providerID(provider), localID: $0) }

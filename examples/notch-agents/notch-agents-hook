@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Claude Code hook for the Notch Agents extension in Boring Notch.
+
+Claude Code runs this for each hook event and passes the event as JSON on
+stdin. It reports what the session is doing to the extension on 127.0.0.1.
+
+  notch-agents-hook          report the event, in the background
+  notch-agents-hook --wait   for PermissionRequest and AskUserQuestion: show
+                             the request in the notch and wait for your answer
+
+It never decides anything itself. If Boring Notch isn't running, the request
+fails, or nobody answers in time, it prints nothing and Claude asks in the
+terminal as usual. The token is read from Boring Notch's settings.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DOMAIN = "dev.kunalvirwal.boringnotch"
+PREFIX = "dev.kunalvirwal.notch-agents."
+TRANSCRIPT_TAIL_BYTES = 400 * 1024
+MAX_ITEMS = 40
+MAX_TEXT = 6000
+
+
+def read_default(key):
+    try:
+        result = subprocess.run(["defaults", "read", DOMAIN, PREFIX + key],
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.strip()
+    return value if result.returncode == 0 and value else None
+
+
+def connection():
+    token = os.environ.get("NOTCH_AGENTS_TOKEN") or read_default("token")
+    port = os.environ.get("NOTCH_AGENTS_PORT") or read_default("port") or "47475"
+    if not token or not port.isdigit():
+        return None
+    return token, int(port)
+
+
+def post(conn, path, payload, timeout):
+    token, port = conn
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def clip(text, limit=MAX_TEXT):
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+# ---------------------------------------------------------------- tool text
+
+def tool_summary(name, data):
+    data = data if isinstance(data, dict) else {}
+    if name == "Bash":
+        return clip(data.get("command", ""), 400)
+    for key in ("file_path", "notebook_path", "path", "url", "pattern", "query", "skill", "description"):
+        if isinstance(data.get(key), str) and data[key]:
+            return clip(data[key], 400)
+    return clip(json.dumps(data, ensure_ascii=False), 300) if data else ""
+
+
+def tool_detail(name, data):
+    data = data if isinstance(data, dict) else {}
+    if name == "Bash":
+        parts = [data.get("description", ""), "$ " + data.get("command", "")]
+        return clip("\n".join(p for p in parts if p), 4000)
+    if name == "Edit":
+        return clip(f"{data.get('file_path', '')}\n\n- {data.get('old_string', '')}\n+ {data.get('new_string', '')}", 4000)
+    if name == "Write":
+        return clip(f"{data.get('file_path', '')}\n\n{data.get('content', '')}", 4000)
+    return clip(json.dumps(data, ensure_ascii=False, indent=2), 4000)
+
+
+# --------------------------------------------------------------- transcript
+
+def transcript_items(path):
+    """The last messages of the conversation, plus any title it has."""
+    items, title = [], None
+    if not path or not os.path.isfile(path):
+        return items, title
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - TRANSCRIPT_TAIL_BYTES))
+            data = handle.read()
+    except OSError:
+        return items, title
+    lines = data.split(b"\n")
+    if size > TRANSCRIPT_TAIL_BYTES:
+        lines = lines[1:]  # the first line is probably cut
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        kind = entry.get("type")
+        if kind == "custom-title" and entry.get("customTitle"):
+            title = entry["customTitle"]
+            continue
+        if kind not in ("user", "assistant") or entry.get("isSidechain") or entry.get("isMeta"):
+            continue
+        uuid, ts = entry.get("uuid"), entry.get("timestamp")
+        content = (entry.get("message") or {}).get("content")
+        if not uuid:
+            continue
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            continue
+        for index, block in enumerate(content):
+            if not isinstance(block, dict):
+                continue
+            item_id = f"{uuid}:{index}"
+            if block.get("type") == "text":
+                text = (block.get("text") or "").strip()
+                # Skip injected context such as <system-reminder> and commands.
+                if not text or text.startswith("<"):
+                    continue
+                items.append({"id": item_id, "role": "user" if kind == "user" else "assistant",
+                              "text": clip(text), "ts": ts})
+            elif block.get("type") == "tool_use" and kind == "assistant":
+                name = block.get("name", "Tool")
+                summary = tool_summary(name, block.get("input"))
+                items.append({"id": item_id, "role": "tool",
+                              "text": clip(f"{name} · {summary}" if summary else name, 400), "ts": ts})
+    return items[-MAX_ITEMS:], title
+
+
+# ------------------------------------------------------------------ report
+
+def report(conn, event):
+    name = event.get("hook_event_name", "")
+    payload = {"event": name, "session_id": event.get("session_id"), "cwd": event.get("cwd", "")}
+    if event.get("session_title"):
+        payload["title"] = event["session_title"]
+    if name == "UserPromptSubmit":
+        payload["prompt"] = clip(event.get("prompt", ""))
+    if name in ("PreToolUse", "PostToolUse"):
+        payload["tool_summary"] = clip(f"{event.get('tool_name', '')} · {tool_summary(event.get('tool_name'), event.get('tool_input'))}", 400)
+    if name == "Stop":
+        payload["last_assistant_message"] = clip(event.get("last_assistant_message", ""))
+    if name in ("Notification", "StopFailure"):
+        payload["message"] = clip(event.get("message") or event.get("error") or "", 400)
+        payload["notification_type"] = event.get("notification_type", "")
+    if name in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "Notification"):
+        items, title = transcript_items(event.get("transcript_path"))
+        payload["messages"] = items
+        if title and "title" not in payload:
+            payload["title"] = title
+    post(conn, "/event", payload, timeout=3)
+
+
+# -------------------------------------------------------------------- wait
+
+def ask(conn, event):
+    """Show a permission request or question in the notch and wait for the answer."""
+    name, tool = event.get("hook_event_name"), event.get("tool_name", "")
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    if name == "PreToolUse" and tool == "AskUserQuestion":
+        questions = tool_input.get("questions")
+        if not isinstance(questions, list) or not questions:
+            return None
+        request = {"kind": "question", "questions": questions}
+    elif name == "PermissionRequest" and tool != "AskUserQuestion":
+        request = {"kind": "permission", "tool_name": tool,
+                   "tool_summary": tool_summary(tool, tool_input), "tool_detail": tool_detail(tool, tool_input)}
+    else:
+        return None
+    request["session_id"] = event.get("session_id")
+
+    created = post(conn, "/request", request, timeout=3)
+    request_id = created.get("id")
+    if not request_id:
+        return None
+    deadline = time.monotonic() + float(created.get("waitSeconds", 120))
+
+    def give_up(*_):
+        try:
+            post(conn, "/cancel", {"id": request_id}, timeout=2)
+        except Exception:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, give_up)
+    signal.signal(signal.SIGINT, give_up)
+    while time.monotonic() < deadline:
+        try:
+            result = post(conn, "/wait", {"id": request_id}, timeout=35)
+        except urllib.error.HTTPError:
+            return None  # the request is gone: Boring Notch restarted
+        if result.get("status") != "decided":
+            continue
+        decision = result.get("decision")
+        if decision == "allow" and name == "PermissionRequest":
+            return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
+        if decision == "deny" and name == "PermissionRequest":
+            return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+                "behavior": "deny", "message": result.get("message") or "Denied from the notch"}}}
+        if decision == "answer" and name == "PreToolUse" and isinstance(result.get("answers"), dict):
+            updated = dict(tool_input)
+            updated["answers"] = result["answers"]
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                           "updatedInput": updated}}
+        return None  # "terminal", or a decision that doesn't fit this event
+    give_up()
+    return None
+
+
+def main():
+    try:
+        event = json.loads(sys.stdin.read(8 * 1024 * 1024) or "{}")
+    except ValueError:
+        return 0
+    if not isinstance(event, dict) or not event.get("session_id"):
+        return 0
+    conn = connection()
+    if conn is None:
+        return 0
+    try:
+        if "--wait" in sys.argv[1:]:
+            output = ask(conn, event)
+            if output is not None:
+                print(json.dumps(output))
+        else:
+            report(conn, event)
+    except Exception:
+        # Never get in Claude's way: without an answer, Claude asks as usual.
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
