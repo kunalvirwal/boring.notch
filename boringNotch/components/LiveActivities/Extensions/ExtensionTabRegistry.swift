@@ -9,13 +9,19 @@ import Combine
 protocol ExtensionTabControllerSource: AnyObject {
     func supportsTabPresentation(_ presentation: ExtensionTabPresentation) -> Bool
     func tabController(id: String, context: ExtensionTabLayoutContext) -> NSViewController?
+    func tabShortcutPressed(_ shortcut: ExtensionTabShortcut, tabID: String)
 }
 
 extension ExtensionTabControllerSource {
     func supportsTabPresentation(_ presentation: ExtensionTabPresentation) -> Bool { presentation == .regular }
+    func tabShortcutPressed(_ shortcut: ExtensionTabShortcut, tabID: String) {}
 }
 
-extension ExtensionRuntime: ExtensionTabControllerSource {}
+extension ExtensionRuntime: ExtensionTabControllerSource {
+    func tabShortcutPressed(_ shortcut: ExtensionTabShortcut, tabID: String) {
+        send(event: shortcut.eventName(tabID: tabID))
+    }
+}
 
 /// Retains providers while their tabs are available, but never retains or
 /// caches view controllers. Each mounted display owns its own controller.

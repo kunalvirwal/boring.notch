@@ -69,16 +69,20 @@ struct ExtensionTabDescriptor: Decodable, Equatable {
     let symbol: String
     let presentations: [ExtensionTabPresentation]?
     let iconPNG: String?
+    /// Keyboard shortcuts active while this tab is showing in an open notch.
+    let shortcuts: [ExtensionTabShortcut]
 
-    init(id: String, title: String, symbol: String, presentations: [ExtensionTabPresentation]? = nil, iconPNG: String? = nil) {
+    init(id: String, title: String, symbol: String, presentations: [ExtensionTabPresentation]? = nil, iconPNG: String? = nil,
+         shortcuts: [ExtensionTabShortcut] = []) {
         self.id = id
         self.title = title
         self.symbol = symbol
         self.presentations = presentations
         self.iconPNG = ExtensionTabIcon.bounded(iconPNG)
+        self.shortcuts = ExtensionTabShortcut.bounded(shortcuts)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, title, symbol, presentations, iconPNG }
+    private enum CodingKeys: String, CodingKey { case id, title, symbol, presentations, iconPNG, shortcuts }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -89,6 +93,14 @@ struct ExtensionTabDescriptor: Decodable, Equatable {
             ? try values.decode([ExtensionTabPresentation].self, forKey: .presentations) : nil
         // An optional artwork mistake must not remove an otherwise valid tab.
         iconPNG = ExtensionTabIcon.bounded(try? values.decode(String.self, forKey: .iconPNG))
+        // Like the icon, a bad shortcut is dropped rather than removing the tab.
+        let declared = (try? values.decode([LossyShortcut].self, forKey: .shortcuts))?.compactMap(\.value) ?? []
+        shortcuts = ExtensionTabShortcut.bounded(declared)
+    }
+
+    private struct LossyShortcut: Decodable {
+        let value: ExtensionTabShortcut?
+        init(from decoder: Decoder) throws { value = try? ExtensionTabShortcut(from: decoder) }
     }
 
     func supports(_ presentation: ExtensionTabPresentation) -> Bool {
@@ -111,6 +123,79 @@ struct ExtensionTabDescriptor: Decodable, Equatable {
     var systemSymbol: String {
         NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil
             ? "puzzlepiece.extension" : symbol
+    }
+}
+
+/// A key a tab handles while it is showing in an open notch, such as ⌘C to
+/// clear. The host registers it only then, and tells the extension with the
+/// event `tab.shortcut:<tab id>:<shortcut id>`. Only letters and digits, with
+/// ⌘ or ⌃, are accepted, so a tab can't capture plain typing or system keys.
+struct ExtensionTabShortcut: Decodable, Hashable, Sendable {
+    enum Modifier: String, Decodable, Hashable, Sendable, CaseIterable {
+        case command, shift, option, control
+    }
+
+    static let maximumCount = 4
+
+    let id: String
+    let key: String
+    let modifiers: Set<Modifier>
+    let title: String?
+
+    init(id: String, key: String, modifiers: Set<Modifier>, title: String? = nil) {
+        self.id = id
+        self.key = key.lowercased()
+        self.modifiers = modifiers
+        self.title = title
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, key, modifiers, title }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let modifiers = try values.decode([Modifier].self, forKey: .modifiers)
+        self.init(id: try values.decode(String.self, forKey: .id),
+                  key: try values.decode(String.self, forKey: .key),
+                  modifiers: Set(modifiers),
+                  title: try values.decodeIfPresent(String.self, forKey: .title))
+        guard modifiers.count == self.modifiers.count, isValid else {
+            throw DecodingError.dataCorruptedError(forKey: .key, in: values, debugDescription: "Invalid tab shortcut")
+        }
+    }
+
+    var isValid: Bool {
+        id.utf8.count <= 64
+            && id.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"#, options: .regularExpression) != nil
+            && key.count == 1 && key.range(of: #"\A[a-z0-9]\z"#, options: .regularExpression) != nil
+            && (modifiers.contains(.command) || modifiers.contains(.control))
+            && (title.map { $0.utf8.count <= 64 && $0.rangeOfCharacter(from: .controlCharacters) == nil } ?? true)
+    }
+
+    /// Valid, distinct by id and by key combination, and at most four.
+    static func bounded(_ shortcuts: [ExtensionTabShortcut]) -> [ExtensionTabShortcut] {
+        var ids = Set<String>()
+        var combos = Set<String>()
+        var result: [ExtensionTabShortcut] = []
+        for shortcut in shortcuts where shortcut.isValid && result.count < maximumCount {
+            guard ids.insert(shortcut.id).inserted, combos.insert(shortcut.comboKey).inserted else { continue }
+            result.append(shortcut)
+        }
+        return result
+    }
+
+    var comboKey: String { Modifier.allCases.filter(modifiers.contains).map(\.rawValue).joined(separator: "+") + "+" + key }
+
+    /// The event the host sends the extension when this is pressed.
+    func eventName(tabID: String) -> String { "tab.shortcut:\(tabID):\(id)" }
+
+    /// Shown to people, for example ⇧⌘C.
+    var displayString: String {
+        var text = ""
+        if modifiers.contains(.control) { text += "⌃" }
+        if modifiers.contains(.option) { text += "⌥" }
+        if modifiers.contains(.shift) { text += "⇧" }
+        if modifiers.contains(.command) { text += "⌘" }
+        return text + key.uppercased()
     }
 }
 

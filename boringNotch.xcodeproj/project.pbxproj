@@ -130,6 +130,7 @@
 		B186543C2C6F49AE000B926A /* ShortcutConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = B186543B2C6F49AE000B926A /* ShortcutConstants.swift */; };
 		B1A7C0DE2F00000000000002 /* TabSwitchingController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A7C0DE2F00000000000001 /* TabSwitchingController.swift */; };
 		B1A7C0DE2F00000000000004 /* NotchAutoCloseTimer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A7C0DE2F00000000000003 /* NotchAutoCloseTimer.swift */; };
+		B1A7C0DE2F00000000000006 /* ExtensionTabShortcutController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A7C0DE2F00000000000005 /* ExtensionTabShortcutController.swift */; };
 		B19016222CC15B3D00E3F12E /* Defaults in Frameworks */ = {isa = PBXBuildFile; productRef = B19016212CC15B3D00E3F12E /* Defaults */; };
 		B19016242CC15B5000E3F12E /* Constants.swift in Sources */ = {isa = PBXBuildFile; fileRef = B19016232CC15B4D00E3F12E /* Constants.swift */; };
 		B1A78C822C8BA08100BD51B0 /* FullscreenMediaDetection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A78C812C8BA08100BD51B0 /* FullscreenMediaDetection.swift */; };
@@ -300,6 +301,7 @@
 		B186543B2C6F49AE000B926A /* ShortcutConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutConstants.swift; sourceTree = "<group>"; };
 		B1A7C0DE2F00000000000001 /* TabSwitchingController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabSwitchingController.swift; sourceTree = "<group>"; };
 		B1A7C0DE2F00000000000003 /* NotchAutoCloseTimer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchAutoCloseTimer.swift; sourceTree = "<group>"; };
+		B1A7C0DE2F00000000000005 /* ExtensionTabShortcutController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionTabShortcutController.swift; sourceTree = "<group>"; };
 		B19016232CC15B4D00E3F12E /* Constants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Constants.swift; sourceTree = "<group>"; };
 		B1A78C812C8BA08100BD51B0 /* FullscreenMediaDetection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullscreenMediaDetection.swift; sourceTree = "<group>"; };
 		B1D365CF2C6A9A6C0047BDBC /* SystemEventIndicatorModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemEventIndicatorModifier.swift; sourceTree = "<group>"; };
@@ -789,6 +791,7 @@
 				B186543B2C6F49AE000B926A /* ShortcutConstants.swift */,
 				B1A7C0DE2F00000000000001 /* TabSwitchingController.swift */,
 				B1A7C0DE2F00000000000003 /* NotchAutoCloseTimer.swift */,
+				B1A7C0DE2F00000000000005 /* ExtensionTabShortcutController.swift */,
 			);
 			path = Shortcuts;
 			sourceTree = "<group>";
@@ -988,6 +991,7 @@
 				B186543C2C6F49AE000B926A /* ShortcutConstants.swift in Sources */,
 				B1A7C0DE2F00000000000002 /* TabSwitchingController.swift in Sources */,
 				B1A7C0DE2F00000000000004 /* NotchAutoCloseTimer.swift in Sources */,
+				B1A7C0DE2F00000000000006 /* ExtensionTabShortcutController.swift in Sources */,
 				11A45C792E34E63100CEB175 /* MediaChecker.swift in Sources */,
 				7EF93DF9889B42E9BCD4634F /* Log.swift in Sources */,
 				1113ABD02E80E6BB00EC13B2 /* ThumbnailService.swift in Sources */,

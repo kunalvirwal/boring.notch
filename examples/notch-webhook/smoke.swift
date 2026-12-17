@@ -119,6 +119,7 @@ struct WebhookSmoke {
         // Tab.
         let tabs = try runtime.tabSnapshot()
         try require(tabs.tabs.map(\.title) == ["Webhook"], "inbox tab published")
+        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘C"], "tab declares ⌘C")
         for presentation in [ExtensionTabPresentation.regular, .compact] {
             let size = presentation == .compact ? CGSize(width: 336, height: 132) : CGSize(width: 578, height: 132)
             guard let tab = runtime.tabController(id: "inbox", context: ExtensionTabLayoutContext(
@@ -158,6 +159,23 @@ struct WebhookSmoke {
         try settleRunLoop()
         try require(try runtime.activitySnapshot().activities.isEmpty, "clear removes all")
         try require(runtime.settingsController() != nil, "settings controller")
+        if let settings = runtime.settingsController() {
+            try capture(settings.view, size: CGSize(width: 460, height: 470),
+                        to: renders.appendingPathComponent("9-settings.png"),
+                        background: NSColor(calibratedWhite: 0.17, alpha: 1))
+        }
+
+        // ⌘C in the Webhook tab clears everything, shown and listed.
+        try require(try http("POST", "/notify", body: #"{"id":"k1","title":"One","duration":0}"#).status == 200, "notice for ⌘C")
+        try settleRunLoop()
+        try require(try !runtime.activitySnapshot().activities.isEmpty, "notice shown before ⌘C")
+        runtime.send(event: "tab.shortcut:inbox:clear")
+        try settleRunLoop()
+        try require(try runtime.activitySnapshot().activities.isEmpty, "⌘C clears the notch")
+        let cleared = try XCTUnwrapTab(runtime)
+        try capture(cleared.view, size: CGSize(width: 578, height: 132), to: renders.appendingPathComponent("10-tab-empty.png"))
+        runtime.send(event: "tab.shortcut:inbox:unknown")
+        try require(try http("GET", "/health").status == 200, "unknown shortcut ignored")
 
         // The default duration comes from settings when a request gives none.
         var sent = Date()
@@ -217,13 +235,21 @@ struct WebhookSmoke {
     }
 
     @MainActor
-    static func capture(_ content: NSView, size: CGSize, to url: URL) throws {
+    static func XCTUnwrapTab(_ runtime: ExtensionRuntime) throws -> NSViewController {
+        guard let tab = runtime.tabController(id: "inbox", context: ExtensionTabLayoutContext(
+            presentation: .regular, displayID: nil, contentSize: CGSize(width: 578, height: 132))) else {
+            throw SmokeFailure.failed("tab controller")
+        }
+        return tab
+    }
+
+    static func capture(_ content: NSView, size: CGSize, to url: URL, background: NSColor = .black) throws {
         var view = content
         if content.window == nil {
             // Tabs draw on the notch's black background in dark mode.
             let container = NSView(frame: NSRect(origin: .zero, size: size))
             container.wantsLayer = true
-            container.layer?.backgroundColor = NSColor.black.cgColor
+            container.layer?.backgroundColor = background.cgColor
             container.appearance = NSAppearance(named: .darkAqua)
             content.frame = container.bounds
             content.autoresizingMask = [.width, .height]

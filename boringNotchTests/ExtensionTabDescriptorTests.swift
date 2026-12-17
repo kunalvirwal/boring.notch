@@ -9,6 +9,47 @@ import ImageIO
 
 final class ExtensionTabDescriptorTests: XCTestCase {
     @MainActor
+    func testTabShortcutsAreParsedAndBadOnesDropped() throws {
+        let shortcuts: [Any] = [
+            ["id": "clear", "key": "C", "modifiers": ["command"], "title": "Clear"],
+            ["id": "plain", "key": "c", "modifiers": ["shift"]],          // needs ⌘ or ⌃
+            ["id": "arrow", "key": "left", "modifiers": ["command"]],      // letters and digits only
+            ["id": "dupe", "key": "c", "modifiers": ["command"]],          // same combination
+            ["id": "clear", "key": "k", "modifiers": ["command"]],         // same id
+            ["id": "bad id", "key": "k", "modifiers": ["command"]],
+            ["id": "twice", "key": "k", "modifiers": ["command", "command"]],
+            ["id": "unknown", "key": "k", "modifiers": ["hyper"]],
+            42,
+            ["id": "refresh", "key": "r", "modifiers": ["command", "shift"]],
+            ["id": "a", "key": "1", "modifiers": ["control"]],
+            ["id": "b", "key": "2", "modifiers": ["control"]],
+            ["id": "c", "key": "3", "modifiers": ["control"]],             // over the limit of four
+        ]
+        let json = try JSONSerialization.data(withJSONObject: ["tabs": [["id": "inbox", "title": "Inbox", "symbol": "bell",
+                                                                         "shortcuts": shortcuts]]])
+        let snapshot = try JSONDecoder().decode(ExtensionTabSnapshot.self, from: json)
+        try snapshot.validate()
+        let parsed = snapshot.tabs[0].shortcuts
+        XCTAssertEqual(parsed.map(\.id), ["clear", "refresh", "a", "b"])
+        XCTAssertEqual(parsed[0].key, "c")
+        XCTAssertEqual(parsed[0].displayString, "⌘C")
+        XCTAssertEqual(parsed[1].displayString, "⇧⌘R")
+        XCTAssertEqual(parsed[0].eventName(tabID: "inbox"), "tab.shortcut:inbox:clear")
+    }
+
+    @MainActor
+    func testMalformedShortcutListKeepsTheTab() throws {
+        for value: Any in [NSNull(), "⌘C", 7, ["id": "clear"]] {
+            let json = try JSONSerialization.data(withJSONObject: ["tabs": [["id": "inbox", "title": "Inbox", "symbol": "bell",
+                                                                             "shortcuts": value]]])
+            let snapshot = try JSONDecoder().decode(ExtensionTabSnapshot.self, from: json)
+            try snapshot.validate()
+            XCTAssertEqual(snapshot.tabs.count, 1)
+            XCTAssertTrue(snapshot.tabs[0].shortcuts.isEmpty)
+        }
+    }
+
+    @MainActor
     func testOptionalPublisherIconDecodesAsBoundedTemplate() throws {
         let png = try TabIconFixture.png(width: 128, height: 64)
         let json = try JSONSerialization.data(withJSONObject: ["tabs": [["id": "tasks", "title": "Tasks", "symbol": "checklist", "iconPNG": png]]])

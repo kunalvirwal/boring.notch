@@ -715,42 +715,39 @@ private final class NoticeRegionController: NSHostingController<NoticeRegion> {
     }
 }
 
+private struct KeyCap: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(.white.opacity(0.55))
+            .padding(.horizontal, 4).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(.white.opacity(0.18)))
+    }
+}
+
 private struct InboxTab: View {
     @ObservedObject var state: WebhookState
     let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label("Webhook", systemImage: "bell.badge").font(.headline)
-                Spacer()
-                if !state.history.isEmpty {
-                    Button("Clear") { state.clearHistory() }.controlSize(.small)
-                }
-                Text(statusText).font(.caption).foregroundStyle(statusColor).lineLimit(1)
-                Toggle("Server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .help(state.serverEnabled ? "Turn the webhook server off" : "Turn the webhook server on")
-                    .accessibilityLabel("Webhook server")
-            }
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            header
             if !state.serverEnabled {
-                Text("The server is off. Scripts can't send notifications until you turn it on.")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else if state.serverEnabled, !state.isListening, state.serverStatus != "Starting…" {
-                Text(state.serverStatus).font(.callout).foregroundStyle(.orange).lineLimit(2)
+                banner("pause.circle", "Server off. Scripts can't send notifications until you turn it on.", .white.opacity(0.5))
+            } else if hasError {
+                banner("exclamationmark.triangle.fill", state.serverStatus, .orange)
             }
             if state.history.isEmpty {
-                Text("No notifications yet. Send one with the notch command or curl.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                emptyState
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         ForEach(state.history) { notice in row(notice) }
                     }
                 }
+                .scrollIndicators(.never)
             }
         }
         .padding(compact ? 10 : 12)
@@ -758,16 +755,93 @@ private struct InboxTab: View {
         .disabled(!state.isAvailable)
     }
 
-    private var statusText: String {
-        if !state.serverEnabled { return "Off" }
-        if state.isListening { return compact ? "On" : "On · :\(WebhookDefaults.port)" }
-        return state.serverStatus == "Starting…" ? "Starting…" : "Error"
+    // MARK: Header
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bell.badge.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 22, height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.white.opacity(0.1)))
+            Text("Webhook").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+            if !state.history.isEmpty {
+                Text("\(state.history.count)")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(.white.opacity(0.08)))
+            }
+            Spacer(minLength: 6)
+            statusPill
+            if !state.history.isEmpty {
+                Button { state.clearHistory() } label: {
+                    HStack(spacing: 5) {
+                        Text("Clear").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+                        if !compact { KeyCap(text: "⌘C") }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(.white.opacity(0.08)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Clear all notifications (⌘C)")
+            }
+            Toggle("Server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help(state.serverEnabled ? "Turn the webhook server off" : "Turn the webhook server on")
+                .accessibilityLabel("Webhook server")
+        }
     }
 
-    private var statusColor: Color {
-        if !state.serverEnabled { return .secondary }
-        return state.isListening ? .green : .orange
+    private var hasError: Bool {
+        state.serverEnabled && !state.isListening && state.serverStatus != "Starting…"
     }
+
+    private var statusPill: some View {
+        let (label, color): (String, Color) = {
+            if !state.serverEnabled { return ("Off", .gray) }
+            if state.isListening { return ("Live", .green) }
+            return hasError ? ("Error", .orange) : ("Starting", .yellow)
+        }()
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+                .shadow(color: color.opacity(state.isListening ? 0.7 : 0), radius: 3)
+            Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+            if state.isListening, !compact {
+                Text(verbatim: ":\(WebhookDefaults.port)")
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Capsule().fill(.white.opacity(0.06)))
+        .help(state.serverStatus)
+    }
+
+    private func banner(_ symbol: String, _ text: String, _ tint: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
+        }
+        .font(.system(size: 11))
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 4) {
+            Image(systemName: "tray").font(.system(size: 20, weight: .light)).foregroundStyle(.white.opacity(0.3))
+            Text("No notifications yet").font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.6))
+            if !compact {
+                Text("Send one with the notch command or curl.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Rows
 
     private func row(_ notice: Notice) -> some View {
         HStack(alignment: .top, spacing: 8) {
@@ -778,116 +852,193 @@ private struct InboxTab: View {
                         .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                         .foregroundStyle(notice.title.isEmpty ? notice.bodyColor : notice.titleColor)
                     Spacer(minLength: 4)
-                    Text(notice.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary)
+                    Text(notice.createdAt, style: .time).font(.system(size: 10)).foregroundStyle(.white.opacity(0.4))
                 }
                 if !notice.title.isEmpty, !notice.body.isEmpty {
-                    Text(notice.body).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(notice.body).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
                         .lineLimit(compact ? 1 : 2)
                 }
             }
             if state.active.contains(where: { $0.id == notice.id }) {
                 Button { state.dismiss(notice.id) } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.4))
                     .help("Dismiss from the notch")
             }
         }
         .padding(6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
     }
 }
 
 private struct WebhookSettings: View {
     @ObservedObject var state: WebhookState
     @State private var portText = String(WebhookDefaults.port)
+    @State private var savedPort = WebhookDefaults.port
+    @State private var durationText = WebhookSettings.format(WebhookDefaults.defaultDuration)
+    @State private var savedDuration = WebhookDefaults.defaultDuration
     @State private var token = WebhookDefaults.token
     @State private var showToken = false
+    @State private var confirmRegenerate = false
     @State private var portError: String?
-    @State private var durationText = WebhookSettings.format(WebhookDefaults.defaultDuration)
     @State private var durationError: String?
+    @State private var copied: String?
     let restart: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Notch webhook").font(.title2.bold())
-            Text("Local scripts can show notifications in the notch. The server only accepts connections from this Mac.")
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 6) {
-                Circle().fill(state.isListening ? Color.green : Color.red).frame(width: 8, height: 8)
-                Text(state.serverStatus)
-            }
-
-            Toggle("Enable server", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
-
+        VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Default duration")
-                    TextField("6", text: $durationText).frame(width: 70)
-                        .onSubmit(applyDuration)
-                    Text("seconds")
+                Text("Notch Webhook").font(.title3.weight(.semibold))
+                Text("Lets scripts on this Mac show notifications in the notch. Only programs on this Mac can connect.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            section("Server") {
+                row("Status") {
+                    HStack(spacing: 6) {
+                        Circle().fill(statusColor).frame(width: 7, height: 7)
+                        Text(state.serverStatus).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                Divider()
+                row("Enabled") {
+                    Toggle("Enabled", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
+                        .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                }
+                Divider()
+                row("Port", error: portError) {
+                    numberField($portText, prompt: "47474", width: 72, submit: applyPort)
+                    Button("Apply", action: applyPort)
+                        .disabled(UInt16(portText.trimmingCharacters(in: .whitespaces)) == savedPort)
+                }
+                Divider()
+                row("Default duration", error: durationError,
+                    note: "Used when a script doesn't set one. 0 keeps notifications until dismissed.") {
+                    numberField($durationText, prompt: "6", width: 56, submit: applyDuration)
+                    Text("sec").foregroundStyle(.secondary)
                     Button("Apply", action: applyDuration)
-                    if let durationError { Text(durationError).foregroundStyle(.red).font(.caption) }
+                        .disabled(Double(durationText.trimmingCharacters(in: .whitespaces)) == savedDuration)
                 }
-                Text("Used when a script sends no duration. 0 keeps notifications until dismissed.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
 
-            HStack {
-                Text("Port")
-                TextField("47474", text: $portText).frame(width: 80)
-                    .onSubmit(applyPort)
-                Button("Apply", action: applyPort)
-                if let portError { Text(portError).foregroundStyle(.red).font(.caption) }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Token")
-                HStack {
-                    Text(showToken ? token : String(repeating: "•", count: 24))
-                        .font(.system(.body, design: .monospaced))
+            section("Access token") {
+                HStack(spacing: 8) {
+                    Text(showToken ? token : String(repeating: "•", count: 20))
+                        .font(.system(.callout, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle)
                         .textSelection(.enabled)
-                        .lineLimit(1)
-                    Spacer()
-                    Button(showToken ? "Hide" : "Show") { showToken.toggle() }
-                    Button("Copy") { copy(token) }
-                    Button("Regenerate") { token = WebhookDefaults.regenerateToken() }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    iconButton(showToken ? "eye.slash" : "eye", help: showToken ? "Hide token" : "Show token") {
+                        showToken.toggle()
+                    }
+                    iconButton(copied == "token" ? "checkmark" : "doc.on.doc", help: "Copy token") {
+                        copy(token, as: "token")
+                    }
+                    iconButton("arrow.clockwise", help: "Regenerate token") { confirmRegenerate = true }
                 }
-                Text("Scripts send it as Authorization: Bearer <token>. Regenerating stops old scripts working.")
+                .padding(.vertical, 6)
+                Text("Scripts send it as Authorization: Bearer <token>.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack {
-                Button("Copy shell setup") {
-                    copy("export NOTCH_TOKEN=\(token)\nexport NOTCH_PORT=\(WebhookDefaults.port)")
+            HStack(spacing: 8) {
+                Button {
+                    copy("export NOTCH_TOKEN=\(token)\nexport NOTCH_PORT=\(WebhookDefaults.port)", as: "shell")
+                } label: {
+                    Label(copied == "shell" ? "Copied" : "Copy Shell Setup",
+                          systemImage: copied == "shell" ? "checkmark" : "terminal")
                 }
-                Button("Send test notification") {
+                Button {
                     _ = try? state.upsert(NoticeRequest(title: "Notch webhook", body: "It works",
                                                         icon: "checkmark", color: "#22C55E"))
+                } label: {
+                    Label("Send Test", systemImage: "paperplane")
                 }
+                .disabled(!state.isListening)
             }
         }
         .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(!state.isAvailable)
+        .confirmationDialog("Regenerate the token?", isPresented: $confirmRegenerate) {
+            Button("Regenerate", role: .destructive) { token = WebhookDefaults.regenerateToken() }
+        } message: {
+            Text("Scripts using the old token will stop working until they use the new one.")
+        }
+    }
+
+    // MARK: Building blocks
+
+    private var statusColor: Color {
+        if !state.serverEnabled { return .gray }
+        return state.isListening ? .green : .orange
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 0) { content() }
+        }
+    }
+
+    private func row<Content: View>(_ label: String, error: String? = nil, note: String? = nil,
+                                    @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(label)
+                Spacer(minLength: 12)
+                content()
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            } else if let note {
+                Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 7)
+    }
+
+    private func numberField(_ text: Binding<String>, prompt: String, width: CGFloat,
+                             submit: @escaping () -> Void) -> some View {
+        TextField("", text: text, prompt: Text(prompt))
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .frame(width: width)
+            .onSubmit(submit)
+    }
+
+    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).frame(width: 16, height: 16) }
+            .buttonStyle(.borderless)
+            .help(help)
+            .accessibilityLabel(help)
     }
 
     private func applyPort() {
         guard let value = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(value) else {
-            portError = "Use 1024 to 65535"
+            portError = "Use a port from 1024 to 65535"
             return
         }
         portError = nil
+        portText = String(value)
+        guard UInt16(value) != savedPort else { return }
         WebhookDefaults.port = UInt16(value)
+        savedPort = UInt16(value)
         restart()
     }
 
     private func applyDuration() {
         let text = durationText.trimmingCharacters(in: .whitespaces)
         guard let value = Double(text), value.isFinite, WebhookDefaults.durationRange.contains(value) else {
-            durationError = "Use 0 to 86400"
+            durationError = "Use 0 to 86400 seconds"
             return
         }
         durationError = nil
         WebhookDefaults.defaultDuration = value
+        savedDuration = value
         durationText = Self.format(value)
     }
 
@@ -895,9 +1046,14 @@ private struct WebhookSettings: View {
         seconds.rounded() == seconds ? String(Int(seconds)) : String(seconds)
     }
 
-    private func copy(_ text: String) {
+    private func copy(_ text: String, as kind: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        copied = kind
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            if copied == kind { copied = nil }
+        }
     }
 }
 
@@ -995,7 +1151,9 @@ final class WebhookPlugin {
 
     func tabSnapshot() -> UnsafePointer<CChar>? {
         encode(["tabs": [["id": "inbox", "title": "Webhook", "symbol": "bell.badge",
-                          "presentations": ["regular", "compact"]]]])
+                          "presentations": ["regular", "compact"],
+                          "shortcuts": [["id": "clear", "key": "c", "modifiers": ["command"],
+                                         "title": "Clear notifications"]]]]])
     }
 
     private func encode(_ value: [String: Any]) -> UnsafePointer<CChar>? {
@@ -1021,7 +1179,7 @@ final class WebhookPlugin {
         let controller = NSHostingController(rootView: WebhookSettings(state: state) { [weak self] in
             self?.startServer()
         })
-        controller.preferredContentSize = NSSize(width: 460, height: 360)
+        controller.preferredContentSize = NSSize(width: 460, height: 470)
         settings = controller
         return controller
     }
@@ -1029,6 +1187,7 @@ final class WebhookPlugin {
     func event(_ name: String) {
         switch name {
         case "wake", "session-active": state.expire()
+        case "tab.shortcut:inbox:clear": state.clearHistory()
         // Same as the switch in the Webhook tab; used by the smoke test.
         case "dev.kunalvirwal.notch-webhook.server-off": state.setServerEnabled(false)
         case "dev.kunalvirwal.notch-webhook.server-on": state.setServerEnabled(true)

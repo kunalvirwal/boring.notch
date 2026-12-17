@@ -37,7 +37,10 @@ final class TabSwitchingController {
         KeyboardShortcuts.disable(names)
         registered = false
         refresh()
+        ExtensionTabShortcutController.shared.start { [weak self] in self?.isAnyNotchOpen ?? false }
     }
+
+    var isAnyNotchOpen: Bool { openModels.values.contains { $0.model?.notchState == .open } }
 
     func notchStateChanged(_ model: BoringViewModel) {
         let key = ObjectIdentifier(model)
@@ -52,6 +55,7 @@ final class TabSwitchingController {
     private func refresh() {
         openModels = openModels.filter { $0.value.model?.notchState == .open }
         let shouldRegister = started && !openModels.isEmpty
+        ExtensionTabShortcutController.shared.refresh()
         guard shouldRegister != registered else { return }
         registered = shouldRegister
         if shouldRegister {

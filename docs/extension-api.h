@@ -97,6 +97,11 @@ void *bn_extension_activity_view_v1(void *instance, const char *activity_id,
  * without removing the tab. Decoded icons are cached; icon metadata changes
  * preserve mounted controller identity. The entire snapshot still fits 65,536
  * bytes, including base64 artwork. No binary ABI version change is needed.
+ * Optional shortcuts: up to 4 of {"id","key","modifiers","title"?}. key is one
+ * letter or digit; modifiers ⊆ command/shift/option/control and includes
+ * command or control. Registered only while a notch is open on the tab; a press
+ * arrives as the event "tab.shortcut:<tab id>:<shortcut id>". Invalid entries
+ * are dropped without removing the tab.
  * Optional presentations is a nonempty, unique array of "regular"/"compact".
  * Omitting it means ["regular"], preserving existing bundles. Compact support
  * requires both explicit declaration and tab_view_v2 below; it is never inferred
