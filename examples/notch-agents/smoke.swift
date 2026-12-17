@@ -177,6 +177,75 @@ struct AgentsSmoke {
         try renderTab(runtime, .compact, CGSize(width: 336, height: 132), renders.appendingPathComponent("9-tab-compact.png"))
         try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("10-expanded-done.png"))
 
+        // A turn that ends on a question is held, and a reply from the notch continues it.
+        let wrapLine: [String: Any] = ["type": "assistant", "uuid": "w1", "timestamp": "2026-12-17T10:01:00.000Z",
+            "message": ["role": "assistant", "content": [["type": "tool_use", "id": "t9", "name": "mcp__ccd_turn__wrap_up",
+                "input": ["recap": "Fixed it.", "ask": "Push the fix to GitHub?",
+                          "actions": [["label": "Yes, push it"], ["label": "Not yet"], ["action": "commit", "label": "Commit"]]]]]]]
+        let handle = try FileHandle(forWritingTo: transcript)
+        handle.seekToEndOfFile()
+        handle.write(Data(("\n" + String(data: try JSONSerialization.data(withJSONObject: wrapLine), encoding: .utf8)!).utf8))
+        try handle.close()
+        process = try startHook(hook, event("Stop", ["last_assistant_message": "Fixed it. Push the fix to GitHub?"]), wait: true)
+        guard let replyID = waitForPending(runtime) else { throw SmokeFailure.failed("end-of-turn question shows in the notch") }
+        print("ok  end-of-turn question shows in the notch")
+        try require(try runtime.activitySnapshot().activities.first { $0.id == "act-" + replyID }?.label == "Claude: Asks you",
+                    "alert says Claude asks you")
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("13-tab-reply.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("14-expanded-reply.png"))
+        runtime.send(event: "tab.shortcut:agents:down")
+        runtime.send(event: "tab.shortcut:agents:open")
+        result = try finish(process)
+        let replied = json(result)
+        try require(replied?["decision"] as? String == "block"
+                     && replied?["reason"] as? String == "The user replied from the notch: Yes, push it",
+                    "↓↩ replies with the first button and Claude continues")
+
+        // A turn without a question is never held.
+        let quiet = Date()
+        // Claude finishes again after your reply: the answered question isn't held again.
+        result = try runHook(hook, event("Stop", ["last_assistant_message": "Pushed."]), wait: true).output
+        try require(result.isEmpty && Date().timeIntervalSince(quiet) < 5, "an answered question is not held twice")
+        let plainFile = scratch.appendingPathComponent("plain.jsonl")
+        try "".write(to: plainFile, atomically: true, encoding: .utf8)
+        var plain = event("Stop", ["last_assistant_message": "All done."])
+        plain["transcript_path"] = plainFile.path
+        result = try runHook(hook, plain, wait: true).output
+        try require(result.isEmpty && Date().timeIntervalSince(quiet) < 5, "a turn that asks nothing ends normally")
+
+        // A final reply ending in a question counts, with no buttons.
+        var asked = event("Stop", ["last_assistant_message": "I changed two files.\n\nShould I also update the docs?"])
+        asked["transcript_path"] = plainFile.path
+        process = try startHook(hook, asked, wait: true)
+        guard let plainID = waitForPending(runtime) else { throw SmokeFailure.failed("question mark turn held") }
+        runtime.send(event: test + "decide:\(plainID):terminal")
+        result = try finish(process)
+        try require(result.isEmpty, "Reply in Claude instead lets the session stop")
+
+        // Replying in the Claude app during a hold lets go at once and clears the notch.
+        let appFile = scratch.appendingPathComponent("app.jsonl")
+        try "".write(to: appFile, atomically: true, encoding: .utf8)
+        var held = event("Stop", ["last_assistant_message": "Ready. Want me to run the tests?"])
+        held["transcript_path"] = appFile.path
+        process = try startHook(hook, held, wait: true)
+        guard waitForPending(runtime) != nil else { throw SmokeFailure.failed("held turn shows") }
+        let queued = Date()
+        try #"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-17T10:05:00.000Z","sessionId":"x","content":"yes"}"#
+            .write(to: appFile, atomically: false, encoding: .utf8)
+        result = try finish(process)
+        try require(result.isEmpty && Date().timeIntervalSince(queued) < 4, "replying in Claude releases the hold")
+        try require(waitFor { (try? runtime.activitySnapshot().activities.contains { $0.id.hasPrefix("act-") }) == false },
+                    "the notch withdraws the question")
+
+        // Answering a permission in Claude: once Claude uses the tool, the notch clears it.
+        process = try startHook(hook, event("PermissionRequest", bash), wait: true)
+        guard waitForPending(runtime) != nil else { throw SmokeFailure.failed("permission for app answer") }
+        try require(try runHook(hook, event("PostToolUse", bash)).status == 0, "hook reports the tool ran")
+        try require(waitFor { (try? runtime.activitySnapshot().activities.contains { $0.id.hasPrefix("act-") }) == false },
+                    "a permission answered in Claude leaves the notch")
+        process.terminate()
+        _ = try? finish(process)
+
         // Without Boring Notch, the hook steps aside at once.
         let started = Date()
         let offline = try runHook(hook, event("PermissionRequest", bash), wait: true, port: 1)

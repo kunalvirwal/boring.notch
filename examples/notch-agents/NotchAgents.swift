@@ -136,6 +136,8 @@ struct PendingAction: Identifiable, Equatable {
     enum Kind: Equatable {
         case permission(tool: String, summary: String, detail: String)
         case question([Question])
+        /// The turn ended asking you something; your reply continues it.
+        case reply(question: String, choices: [String])
     }
 
     let id: String
@@ -143,6 +145,8 @@ struct PendingAction: Identifiable, Equatable {
     let kind: Kind
     let createdAt: Date
     let deadline: Date
+    /// What the request came from, such as the end-of-turn question's tool call.
+    var sourceID: String? = nil
 
     var isQuestion: Bool { if case .question = kind { return true } else { return false } }
 }
@@ -151,6 +155,7 @@ enum Decision: Equatable {
     case allow
     case deny(String)
     case answer([String: String])
+    case reply(String)
     case terminal
 
     var json: [String: Any] {
@@ -158,6 +163,7 @@ enum Decision: Equatable {
         case .allow: return ["status": "decided", "decision": "allow"]
         case .deny(let message): return ["status": "decided", "decision": "deny", "message": message]
         case .answer(let answers): return ["status": "decided", "decision": "answer", "answers": answers]
+        case .reply(let text): return ["status": "decided", "decision": "reply", "text": text]
         case .terminal: return ["status": "decided", "decision": "terminal"]
         }
     }
@@ -212,7 +218,13 @@ struct AgentNotice: Identifiable, Equatable {
 
 enum RequestError: Error {
     case invalid(String)
-    var message: String { if case .invalid(let text) = self { return text } else { return "invalid request" } }
+    case duplicate
+    var message: String {
+        switch self {
+        case .invalid(let text): return text
+        case .duplicate: return "this question was already shown"
+        }
+    }
 }
 
 enum Limits {
@@ -297,12 +309,18 @@ enum ActionParser {
             }
             guard !questions.isEmpty else { throw RequestError.invalid("questions must not be empty") }
             kind = .question(questions)
+        case "reply":
+            let question = Limits.clip(object["question"] as? String ?? "", 600)
+            guard !question.isEmpty else { throw RequestError.invalid("question must not be empty") }
+            let choices = ((object["choices"] as? [String]) ?? []).prefix(4).map { Limits.clip($0, 60) }.filter { !$0.isEmpty }
+            kind = .reply(question: question, choices: Array(choices))
         default:
-            throw RequestError.invalid("kind must be permission or question")
+            throw RequestError.invalid("kind must be permission, question or reply")
         }
         let id = "r-" + UUID().uuidString.lowercased().prefix(12)
         return PendingAction(id: String(id), sessionID: session, kind: kind, createdAt: now,
-                             deadline: now.addingTimeInterval(TimeInterval(waitSeconds)))
+                             deadline: now.addingTimeInterval(TimeInterval(waitSeconds)),
+                             sourceID: (object["source_id"] as? String).map { Limits.clip($0, 128) })
     }
 }
 
@@ -335,6 +353,8 @@ final class AgentsState: ObservableObject {
                 } else {
                     keys = ["a:open"]
                 }
+            case .reply(_, let choices):
+                keys = choices.indices.map { "a:opt\($0)" } + ["a:open"]
             }
         }
         return keys + sessions.map { "s:" + $0.id }
@@ -352,6 +372,9 @@ final class AgentsState: ObservableObject {
 
     /// Decisions waiting to be collected by the hook's long poll.
     private var decisions: [String: Decision] = [:]
+    /// End-of-turn questions already shown, so a later stop in the same turn
+    /// isn't held for the same question again.
+    private var seenSources: [String] = []
     private var waiters: [String: [(Decision?) -> Void]] = [:]
 
     func setServerEnabled(_ enabled: Bool) {
@@ -408,9 +431,16 @@ final class AgentsState: ObservableObject {
         case "a:deny": decide(action.id, .deny("Denied from the notch"))
         case "a:open": return action.sessionID
         default:
-            if key.hasPrefix("a:opt"), let index = Int(key.dropFirst(5)), case .question(let questions) = action.kind,
-               let question = questions.first, question.options.indices.contains(index) {
-                decide(action.id, .answer([question.text: question.options[index].label]))
+            guard key.hasPrefix("a:opt"), let index = Int(key.dropFirst(5)) else { return nil }
+            switch action.kind {
+            case .question(let questions):
+                if let question = questions.first, question.options.indices.contains(index) {
+                    decide(action.id, .answer([question.text: question.options[index].label]))
+                }
+            case .reply(_, let choices):
+                if choices.indices.contains(index) { decide(action.id, .reply(choices[index])) }
+            case .permission:
+                break
             }
         }
         return nil
@@ -477,9 +507,21 @@ final class AgentsState: ObservableObject {
             }
         }
         if payload.event == "SessionEnd" { resolve(sessionID: payload.sessionID, with: .terminal) }
+        // Claude used the tool: its permission or question was answered in Claude.
+        if payload.event == "PostToolUse", let tool = payload.toolSummary?.components(separatedBy: " · ").first {
+            for action in pending where action.sessionID == payload.sessionID {
+                switch action.kind {
+                case .permission(let name, _, _) where name == tool: cancel(action.id, handoff: .app)
+                case .question where tool == "AskUserQuestion": cancel(action.id, handoff: .app)
+                default: break
+                }
+            }
+        }
         if payload.event == "UserPromptSubmit" || payload.event == "PostToolUse" {
             // A session that moves on was answered somewhere else.
-            if payload.event == "UserPromptSubmit" { resolve(sessionID: payload.sessionID, with: .terminal) }
+            if payload.event == "UserPromptSubmit" {
+                for action in pending where action.sessionID == payload.sessionID { cancel(action.id, handoff: .app) }
+            }
         }
         if payload.event == "Stop", notifyOnFinish, let session = session(id: payload.sessionID) {
             post(AgentNotice(id: "done-\(session.id)", sessionID: session.id, kind: .finished, label: "Done",
@@ -538,12 +580,21 @@ final class AgentsState: ObservableObject {
     func add(_ action: PendingAction) throws {
         guard isAvailable else { throw RequestError.invalid("extension is shutting down") }
         guard pending.count < Limits.maximumPending else { throw RequestError.invalid("too many pending requests") }
+        if let source = action.sourceID, !source.isEmpty {
+            guard !seenSources.contains(source) else { throw RequestError.duplicate }
+            seenSources.append(source)
+            if seenSources.count > 500 { seenSources.removeFirst(100) }
+        }
         pending.append(action)
+        if highlightKey?.hasPrefix("a:") == true || pending.count == 1 { highlightKey = nil }
         withSession(action.sessionID, cwd: "", now: action.createdAt) { $0.phase = .waiting }
         refreshNotices(now: action.createdAt)
     }
 
-    func decide(_ id: String, _ decision: Decision, timedOut: Bool = false) {
+    /// How a request ended when it wasn't answered in the notch.
+    enum Handoff { case button, timeout, app }
+
+    func decide(_ id: String, _ decision: Decision, handoff: Handoff = .button) {
         guard let action = pending.first(where: { $0.id == id }) else { return }
         pending.removeAll { $0.id == id }
         if highlightKey?.hasPrefix("a:") == true { highlightKey = nil }
@@ -557,8 +608,20 @@ final class AgentsState: ObservableObject {
             record = "You denied \(tool)" + (summary.isEmpty ? "" : ": \(summary)")
         case (.answer(let answers), .question(let questions)):
             record = "You answered: " + questions.compactMap { answers[$0.text] }.joined(separator: " · ")
+        case (.reply(let text), _):
+            record = "You replied: " + text
+        case (.terminal, .reply):
+            switch handoff {
+            case .app: record = "You replied in Claude"
+            case .timeout: record = "No reply from the notch; Claude stopped as usual"
+            case .button: record = "Left to reply in Claude"
+            }
         case (.terminal, _):
-            record = timedOut ? "Not answered in time, so Claude asked in the terminal" : "Handed back to the terminal"
+            switch handoff {
+            case .app: record = "Answered in Claude"
+            case .timeout: record = "Not answered in time, so Claude asked in the terminal"
+            case .button: record = "Handed back to the terminal"
+            }
         default:
             record = "Answered"
         }
@@ -577,9 +640,10 @@ final class AgentsState: ObservableObject {
     }
 
     /// The hook gave up waiting; Claude asks in the terminal now.
-    func cancel(_ id: String) {
+    func cancel(_ id: String, handoff: Handoff = .timeout) {
         guard pending.contains(where: { $0.id == id }) else { return }
-        decide(id, .terminal, timedOut: true)
+        decide(id, .terminal, handoff: handoff)
+        decisions.removeValue(forKey: id)  // the hook has gone; nobody collects it
     }
 
     private func resolve(sessionID: String, with decision: Decision) {
@@ -630,6 +694,7 @@ final class AgentsState: ObservableObject {
             switch action.kind {
             case .permission(let tool, _, _): label = "Allow \(tool)?"
             case .question: label = "Question"
+            case .reply: label = "Asks you"
             }
             next.append(AgentNotice(id: "act-\(action.id)", sessionID: action.sessionID, kind: .needsYou,
                                     label: label, detail: project, relevance: "timeSensitive", expiresAt: nil))
@@ -703,6 +768,8 @@ enum AgentsRouter {
                 let action = try ActionParser.parse(object, now: Date(), waitSeconds: waitSeconds)
                 try state.add(action)
                 reply(.ok(["id": action.id, "waitSeconds": waitSeconds]))
+            } catch RequestError.duplicate {
+                reply(.error(409, RequestError.duplicate.message))
             } catch let error as RequestError {
                 reply(.error(400, error.message))
             } catch {
@@ -714,13 +781,14 @@ enum AgentsRouter {
                 reply(.ok(decision?.json ?? ["status": "pending"]))
             }
             guard waiting else { return reply(.error(404, "no such request")) }
+            let seconds = min(max((object["timeout"] as? Double) ?? Limits.longPollSeconds, 1), Limits.longPollSeconds)
             Task { @MainActor [weak state] in
-                try? await Task.sleep(for: .seconds(Limits.longPollSeconds))
+                try? await Task.sleep(for: .seconds(seconds))
                 state?.timeOutWaiter(id)
             }
         case "/cancel":
             guard let id = object["id"] as? String, id.count <= 64 else { return reply(.error(400, "send {\"id\": \"...\"}")) }
-            state.cancel(id)
+            state.cancel(id, handoff: object["reason"] as? String == "app" ? .app : .timeout)
             reply(.ok())
         default:
             reply(.error(404, "unknown path; use /event, /request, /wait, /cancel or /health"))
@@ -904,6 +972,8 @@ private struct ActionCard: View {
                 permission(tool: tool, summary: summary, detail: detail)
             case .question(let questions):
                 question(questions)
+            case .reply(let question, let choices):
+                reply(question: question, choices: choices)
             }
         }
         .padding(roomy ? 14 : 8)
@@ -918,15 +988,84 @@ private struct ActionCard: View {
         return seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
     }
 
+    private var isReply: Bool { if case .reply = action.kind { return true } else { return false } }
+
     private var footer: some View {
         HStack(spacing: 6) {
-            Button("Answer in terminal") { state.decide(action.id, .terminal) }
+            Button(isReply ? "Reply in Claude instead" : "Answer in terminal") { state.decide(action.id, .terminal) }
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.5))
-                .help("Let Claude ask in the terminal or Claude app instead")
-            Text("· falls back in \(remaining)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.35))
+                .help(isReply ? "Let the session finish now; reply in the terminal or Claude app"
+                              : "Let Claude ask in the terminal or Claude app instead")
+            Text(isReply ? "· held for \(remaining)" : "· falls back in \(remaining)")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.35))
         }
+    }
+
+    @State private var replyText = ""
+
+    @ViewBuilder
+    private func reply(question: String, choices: [String]) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "bubble.left.and.text.bubble.right.fill").foregroundStyle(.orange)
+            Text("CLAUDE ASKS").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.orange.opacity(0.9))
+            if let project = state.session(id: action.sessionID)?.project {
+                Text(project).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        Text(question)
+            .font(.system(size: roomy ? 13 : 12, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(roomy ? 4 : 2)
+        if !choices.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
+                    let lit = !roomy && highlight == "a:opt\(index)"
+                    Button { state.decide(action.id, .reply(choice)) } label: {
+                        HStack(spacing: 5) {
+                            if roomy {
+                                Text("\(index + 1)").font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .foregroundStyle(index == 0 ? .black.opacity(0.5) : .white.opacity(0.5))
+                            }
+                            Text(choice)
+                        }
+                    }
+                    .buttonStyle(PillButtonStyle(tint: index == 0 ? .orange : .white, prominent: index == 0))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(lit ? 0.9 : 0), lineWidth: 1.5))
+                    .modifier(NumberKey(index: index, enabled: roomy))
+                }
+            }
+        }
+        if roomy {
+            HStack(spacing: 8) {
+                TextField("", text: $replyText, prompt: Text("Reply to Claude…").foregroundColor(.white.opacity(0.35)), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
+                    .onSubmit(sendReply)
+                Button(action: sendReply) {
+                    HStack(spacing: 5) { Text("Send"); Text("⌘↩").font(.system(size: 9.5, weight: .semibold, design: .rounded)) }
+                }
+                .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
+            }
+        } else {
+            Text(choices.isEmpty ? "↩ on this card opens a reply box" : "Or open the reply box to type your own")
+                .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.4))
+        }
+        footer
+    }
+
+    private func sendReply() {
+        let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        state.decide(action.id, .reply(text))
     }
 
     @ViewBuilder
@@ -1698,7 +1837,7 @@ enum HookSetup {
     static let command = "\"$HOME/.local/bin/notch-agents-hook\""
 
     /// The hooks block for ~/.claude/settings.json. Reporting hooks run in the
-    /// background; the two that wait for you block, up to the wait setting.
+    /// background; the three that wait for you block, up to the wait setting.
     static var json: String {
         func entry(_ args: String = "", async: Bool, matcher: String? = nil) -> [String: Any] {
             var hook: [String: Any] = ["type": "command", "command": command + args]
@@ -1710,7 +1849,8 @@ enum HookSetup {
         let report = [entry(async: true)]
         let hooks: [String: Any] = [
             "SessionStart": report, "UserPromptSubmit": report, "PostToolUse": report,
-            "Stop": report, "StopFailure": report, "Notification": report, "SessionEnd": report,
+            "Stop": report + [entry(" --wait", async: false)],
+            "StopFailure": report, "Notification": report, "SessionEnd": report,
             "PreToolUse": [entry(async: true), entry(" --wait", async: false, matcher: "AskUserQuestion")],
             "PermissionRequest": [entry(" --wait", async: false)],
         ]
@@ -1870,6 +2010,8 @@ final class AgentsPlugin {
                     var answers: [String: String] = [:]
                     for question in questions { answers[question.text] = question.options.first?.label ?? "" }
                     state.decide(action.id, .answer(answers))
+                } else if case .reply(_, let choices) = action.kind {
+                    state.decide(action.id, .reply(choices.first ?? "Yes"))
                 }
             default: break
             }

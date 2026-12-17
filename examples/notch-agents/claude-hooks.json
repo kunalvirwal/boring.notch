@@ -85,6 +85,15 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "\"$HOME/.local/bin/notch-agents-hook\" --wait",
+            "timeout": 600,
+            "type": "command"
+          }
+        ]
       }
     ],
     "StopFailure": [

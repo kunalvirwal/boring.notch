@@ -10,10 +10,17 @@ A Boring Notch extension that mirrors your Claude Code sessions in the notch.
   sessions on the left and the selected conversation on the right: your
   prompts, Claude's replies, the tools it ran, and the request waiting for you.
 
-From the notch you can **approve or deny tool permissions** and **answer
-Claude's multiple-choice questions** (or type your own answer). Replying to a
-session that has finished still happens in the terminal or Claude app: Claude
-Code's hooks can't type into an idle session.
+From the notch you can **approve or deny tool permissions**, **answer
+Claude's multiple-choice questions** (or type your own answer), and **reply
+when a turn ends on a question**, such as the Claude app's end-of-turn box
+with its buttons.
+
+Claude Code can't type into a session that has finished, so for that last one
+the `Stop` hook holds the session open while the question shows in the notch
+(up to the wait setting). Your reply reaches Claude as its next instruction,
+marked "The user replied from the notch". While it is held, the terminal or
+app shows the session as still working; **Reply in Claude instead** releases
+it at once. Turns that don't end on a question are never held.
 
 ## How it works
 
@@ -50,8 +57,9 @@ disk: sessions live in memory and are gone when Boring Notch quits.
 4. Start a new Claude Code session. Hooks load when a session starts.
 
 The reporting hooks run in the background (`"async": true`), so Claude never
-waits for them. Only `PermissionRequest` and the `AskUserQuestion`
-`PreToolUse` hook wait, and only while a request is showing in the notch.
+waits for them. Only `PermissionRequest`, the `AskUserQuestion` `PreToolUse`
+hook and the `Stop --wait` hook wait, and only while a request is showing in
+the notch.
 
 ## Build and test
 
@@ -69,7 +77,7 @@ All endpoints take JSON and need `Authorization: Bearer <token>`.
 | Endpoint | Body | Result |
 | --- | --- | --- |
 | `POST /event` | `event`, `session_id`, `cwd`, `title`, `prompt`, `tool_summary`, `last_assistant_message`, `message`, `notification_type`, `messages` (`id`, `role` user/assistant/tool, `text`, `ts`) | `{"ok":true}` |
-| `POST /request` | `session_id`, `kind` (`permission` with `tool_name`, `tool_summary`, `tool_detail`; or `question` with `questions`) | `{"id", "waitSeconds"}` |
-| `POST /wait` | `{"id"}`, answers within 25 s | `{"status":"pending"}` or `{"status":"decided","decision":"allow"/"deny"/"answer"/"terminal", "message", "answers"}` |
+| `POST /request` | `session_id`, `kind` (`permission` with `tool_name`, `tool_summary`, `tool_detail`; `question` with `questions`; or `reply` with `question`, `choices`) | `{"id", "waitSeconds"}` |
+| `POST /wait` | `{"id"}`, answers within 25 s | `{"status":"pending"}` or `{"status":"decided","decision":"allow"/"deny"/"answer"/"reply"/"terminal", "message", "answers", "text"}` |
 | `POST /cancel` | `{"id"}` | withdraws a request |
 | `GET /health` | none, no token | `{"ok":true}` |
