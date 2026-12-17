@@ -8,6 +8,8 @@ or through Grafana's datasource proxy.
 ![The Homelab tab in the notch](media/notch.png)
 ![The box](media/box.png)
 
+![Homelab in the notch, then the box](media/dashboard.gif)
+
 ## Design
 
 ### Prometheus does the work
@@ -103,6 +105,8 @@ box switches which layout you're editing; the Notch page shows it at real size.
 Right-click any tile to duplicate it, copy it to the other board or delete it.
 
 ![Editing in the box](media/box-edit.png)
+
+![Editing tiles: picking a tile, its query, type and size](media/edit.gif)
 
 ### A tile
 

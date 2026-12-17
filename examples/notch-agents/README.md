@@ -2,7 +2,7 @@
 
 A Boring Notch extension that mirrors your Claude Code sessions in the notch.
 
-![Notch Agents: a running session, a permission request, a question, a reply and Done](media/preview.gif)
+![Notch Agents: answering Claude's question from the notch, then Done](media/answer.gif)
 
 - **Alerts in the closed notch**: "Allow Bash?" or "Question" when Claude needs
   you, "Done" when a session finishes, and a quiet "Working" while it runs.
@@ -24,6 +24,8 @@ hook hands it over and the turn goes on. Each message shows **Queued** (with
 **Cancel**) until Claude has it, then **Sent from the notch**. If the turn is
 held on a question, the field replies to it. An idle session takes no
 messages: Claude Code can't start a turn from outside, so type in Claude.
+
+![Sending a message to a running session from the drop-down](media/message.gif)
 
 Claude Code can't type into a session that has finished, so for that last one
 the `Stop` hook holds the session open while the question shows in the notch

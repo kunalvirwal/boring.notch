@@ -145,12 +145,19 @@ The focused host and installer tests run with `swift test --jobs 4`; the app sti
 
 | | |
 | --- | --- |
-| **[Notch Agents](examples/notch-agents)**: see what your Claude Code sessions are doing, and answer permissions, questions and end-of-turn replies from the notch. Needs a few [Claude Code hooks](examples/notch-agents/README.md#set-up). | ![Notch Agents](examples/notch-agents/media/preview.gif) |
+| **[Notch Agents](examples/notch-agents)**: see what your Claude Code sessions are doing, and answer permissions, questions and end-of-turn replies from the notch. Needs a few [Claude Code hooks](examples/notch-agents/README.md#set-up). | ![Answering Claude's question from the notch, then Done](examples/notch-agents/media/answer.gif) |
 | **[Notch Webhook](examples/notch-webhook)**: show notifications from any script with the [`notch` command](examples/notch-webhook/README.md#the-notch-command), with icons, app logos, colours and progress rings. | ![Notch Webhook](examples/notch-webhook/media/preview.gif) |
+| **[Homelab](examples/notch-homelab)**: your Prometheus or Grafana metrics as stat, gauge and graph tiles in the notch and the box, with a reachability check that stops querying while the server is unreachable. | ![Homelab in the notch, then the box](examples/notch-homelab/media/dashboard.gif) |
 
-Both write their port and token to `~/.config/boring-notch/` (readable only by
+Agents and Webhook write their port and token to `~/.config/boring-notch/` (readable only by
 you), so the hook and the `notch` command connect without any setup or macOS
 prompts.
+
+#### More in action
+
+| | |
+| --- | --- |
+| **Message a running Claude session** from the drop-down box, to steer it mid-turn.<br>![Messaging a session from the box](examples/notch-agents/media/message.gif) | **Edit Homelab tiles in place**: pick a tile, change its PromQL, type and size.<br>![Editing Homelab tiles](examples/notch-homelab/media/edit.gif) |
 
 ## Building from Source
 
