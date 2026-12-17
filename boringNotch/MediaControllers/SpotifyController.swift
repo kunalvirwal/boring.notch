@@ -11,8 +11,16 @@ import SwiftUI
 
 @MainActor
 final class SpotifyController: MediaControllerProtocol {
+    /// Likes through the Spotify Web API, once connected in Settings.
     func setFavorite(_ favorite: Bool) async {
-        // Placeholder
+        var uri = currentTrackURI
+        if uri == nil { uri = await SpotifyLibrary.currentTrackURI() }
+        guard let uri else { return }
+        guard let liked = await SpotifyLibrary.shared.setLiked(favorite, uri: uri),
+              currentTrackURI == nil || currentTrackURI == uri else { return }
+        var updated = playbackState
+        updated.isFavorite = liked
+        playbackState = updated
     }
 
     // MARK: - Properties
@@ -28,7 +36,11 @@ final class SpotifyController: MediaControllerProtocol {
         return true
     }
 
-    var supportsFavorite: Bool { false }
+    var supportsFavorite: Bool { SpotifyLibrary.shared.isConnected }
+
+    /// The playing track's `spotify:track:` URI, when it is one.
+    private var currentTrackURI: String?
+    private var likedCheckTask: Task<Void, Never>?
 
     private var notificationTask: Task<Void, Never>?
 
@@ -58,6 +70,7 @@ final class SpotifyController: MediaControllerProtocol {
     deinit {
         notificationTask?.cancel()
         artworkFetchTask?.cancel()
+        likedCheckTask?.cancel()
     }
 
     // MARK: - Protocol Implementation
@@ -95,7 +108,7 @@ final class SpotifyController: MediaControllerProtocol {
 
     func updatePlaybackInfo() async {
         guard let descriptor = try? await fetchPlaybackInfoAsync() else { return }
-        guard descriptor.numberOfItems >= 10 else { return }
+        guard descriptor.numberOfItems >= 11 else { return }
 
         let isPlaying = descriptor.atIndex(1)?.booleanValue ?? false
         let currentTrack = descriptor.atIndex(2)?.stringValue ?? "Unknown"
@@ -107,6 +120,8 @@ final class SpotifyController: MediaControllerProtocol {
         let isRepeating = descriptor.atIndex(8)?.booleanValue ?? false
         let volumePercentage = descriptor.atIndex(9)?.int32Value ?? 50
         let artworkURL = descriptor.atIndex(10)?.stringValue ?? ""
+        let trackID = descriptor.atIndex(11)?.stringValue ?? ""
+        currentTrackURI = SpotifyLibrary.isTrackURI(trackID) ? trackID : nil
 
         var state = PlaybackState(
             bundleIdentifier: MediaAppBundleID.spotify,
@@ -127,8 +142,12 @@ final class SpotifyController: MediaControllerProtocol {
         if artworkURL == lastArtworkURL, let existingArtwork = self.playbackState.artwork {
             state.artwork = existingArtwork
         }
+        if let currentTrackURI {
+            state.isFavorite = SpotifyLibrary.shared.cachedLiked(currentTrackURI) ?? false
+        }
 
-    playbackState = state
+        playbackState = state
+        refreshLikedState()
 
         if !artworkURL.isEmpty, let url = URL(string: artworkURL) {
             guard artworkURL != lastArtworkURL || state.artwork == nil else { return }
@@ -144,6 +163,7 @@ final class SpotifyController: MediaControllerProtocol {
                         guard let self = self else { return }
                         var updatedState = currentState
                         updatedState.artwork = data
+                        updatedState.isFavorite = self.playbackState.isFavorite
                         self.playbackState = updatedState
                         self.lastArtworkURL = artworkURL
                         self.artworkFetchTask = nil
@@ -158,6 +178,21 @@ final class SpotifyController: MediaControllerProtocol {
     }
 
 // MARK: - Private Methods
+
+    /// Asks Spotify whether the playing track is liked (cached for 30 s), then
+    /// applies the answer if the same track is still playing.
+    private func refreshLikedState() {
+        guard SpotifyLibrary.shared.isConnected, let uri = currentTrackURI else { return }
+        likedCheckTask?.cancel()
+        likedCheckTask = Task { [weak self] in
+            guard let liked = await SpotifyLibrary.shared.isLiked(uri), !Task.isCancelled,
+                  let self, self.currentTrackURI == uri, self.playbackState.isFavorite != liked
+            else { return }
+            var updated = self.playbackState
+            updated.isFavorite = liked
+            self.playbackState = updated
+        }
+    }
 
     private func executeCommand(_ command: String) async {
         await AppleScriptControllerSupport.executeCommand(command, appName: "Spotify")
@@ -184,9 +219,10 @@ final class SpotifyController: MediaControllerProtocol {
                 set repeatState to repeating
                 set currentVolume to sound volume
                 set artworkURL to artwork url of current track
-                return {playerState, currentTrackName, currentTrackArtist, currentTrackAlbum, trackPosition, trackDuration, shuffleState, repeatState, currentVolume, artworkURL}
+                set trackID to id of current track
+                return {playerState, currentTrackName, currentTrackArtist, currentTrackAlbum, trackPosition, trackDuration, shuffleState, repeatState, currentVolume, artworkURL, trackID}
             on error
-                return {false, "Unknown", "Unknown", "Unknown", 0, 0, false, false, 50, ""}
+                return {false, "Unknown", "Unknown", "Unknown", 0, 0, false, false, 50, "", ""}
             end try
         end tell
         """

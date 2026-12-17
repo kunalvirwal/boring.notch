@@ -101,6 +101,7 @@ final class MusicManager: ObservableObject {
     @Published var volumeControlSupported: Bool = true
     @Published var usingAppIconForArtwork: Bool = false
     @Published var canFavoriteTrack: Bool = false
+    private var spotifyStatusCancellable: AnyCancellable?
 
     // Lyrics are now managed by LyricsService
     var lyricsService: LyricsService { LyricsService.shared }
@@ -134,6 +135,19 @@ final class MusicManager: ObservableObject {
         } else {
             activateControllerIfNeeded(preferredMediaController)
         }
+
+        // Connecting or disconnecting Spotify in Settings turns the heart on
+        // or off and loads the playing track's liked state.
+        spotifyStatusCancellable = SpotifyLibrary.shared.$status
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, let controller = self.activeController else { return }
+                self.canFavoriteTrack = controller.supportsFavorite
+                if !self.canFavoriteTrack { self.isFavoriteTrack = false }
+                Task { await controller.updatePlaybackInfo() }
+            }
     }
 
     private static func migrateMediaControllerPreferenceIfNeeded() {
@@ -571,8 +585,9 @@ final class MusicManager: ObservableObject {
 
         if state.bundleIdentifier != self.bundleIdentifier {
             self.bundleIdentifier = state.bundleIdentifier
-            // Update volume control support from active controller
+            // Update volume control and favorite support from active controller
             self.volumeControlSupported = activeController?.supportsVolumeControl ?? false
+            self.canFavoriteTrack = activeController?.supportsFavorite ?? false
         }
 
         let captureBundleIDs = state.effectiveAudioCaptureBundleIdentifiers

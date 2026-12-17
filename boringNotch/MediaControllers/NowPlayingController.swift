@@ -32,7 +32,10 @@ final class NowPlayingController: NowPlayingRuntimeControlling {
     var supportsFavorite: Bool {
         let bundleID = playbackState.bundleIdentifier
         return bundleID == MediaAppBundleID.appleMusic
+            || (bundleID == MediaAppBundleID.spotify && SpotifyLibrary.shared.isConnected)
     }
+
+    private var favoriteRefreshTask: Task<Void, Never>?
 
     func setFavorite(_ favorite: Bool) async {
         let bundleID = playbackState.bundleIdentifier
@@ -49,6 +52,9 @@ final class NowPlayingController: NowPlayingRuntimeControlling {
                 """
                 try? await AppleScriptHelper.executeVoid(script)
             }
+        } else if bundleID == MediaAppBundleID.spotify {
+            guard let uri = await SpotifyLibrary.currentTrackURI() else { return }
+            _ = await SpotifyLibrary.shared.setLiked(favorite, uri: uri)
         }
 
         // Update the favorite state locally and fetch updated info
@@ -297,10 +303,30 @@ final class NowPlayingController: NowPlayingRuntimeControlling {
 
         newPlaybackState.volume = payload.volume ?? (diff ? self.playbackState.volume : 0.5)
 
+        // Keep the liked state while the same track plays; look it up again
+        // when the track changes.
+        let sameTrack = newPlaybackState.bundleIdentifier == self.playbackState.bundleIdentifier
+            && newPlaybackState.title == self.playbackState.title
+            && newPlaybackState.artist == self.playbackState.artist
+        if sameTrack {
+            newPlaybackState.isFavorite = self.playbackState.isFavorite
+        }
+
         self.playbackState = newPlaybackState
+
+        if !sameTrack {
+            favoriteRefreshTask?.cancel()
+            favoriteRefreshTask = Task { [weak self] in
+                await self?.fetchFavoriteStateIfSupported()
+            }
+        }
     }
 
     private func fetchFavoriteStateIfSupported() async {
+        if playbackState.bundleIdentifier == MediaAppBundleID.spotify {
+            await fetchSpotifyLikedState()
+            return
+        }
         guard playbackState.bundleIdentifier == MediaAppBundleID.appleMusic else { return }
 
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: MediaAppBundleID.appleMusic)
@@ -320,6 +346,24 @@ final class NowPlayingController: NowPlayingRuntimeControlling {
             updated.isFavorite = result.booleanValue
             playbackState = updated
         }
+    }
+
+    /// Reads the playing track's URI from Spotify and asks the Web API whether
+    /// it is liked; applies the answer only if the same track is still playing.
+    private func fetchSpotifyLikedState() async {
+        guard SpotifyLibrary.shared.isConnected else { return }
+        let title = playbackState.title
+        let artist = playbackState.artist
+        guard let uri = await SpotifyLibrary.currentTrackURI(),
+              let liked = await SpotifyLibrary.shared.isLiked(uri),
+              !Task.isCancelled,
+              playbackState.bundleIdentifier == MediaAppBundleID.spotify,
+              playbackState.title == title, playbackState.artist == artist,
+              playbackState.isFavorite != liked
+        else { return }
+        var updated = playbackState
+        updated.isFavorite = liked
+        playbackState = updated
     }
 }
 

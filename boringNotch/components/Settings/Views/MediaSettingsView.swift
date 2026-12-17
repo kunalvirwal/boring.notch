@@ -115,6 +115,14 @@ struct MediaSettingsView: View {
             }
 
             Section {
+                SpotifyConnectView()
+            } header: {
+                Text("Spotify Liked Songs")
+            } footer: {
+                SpotifyConnectFooter()
+            }
+
+            Section {
                 Defaults.Toggle(key: .coloredSpectrogram) {
                     Text("Colored spectrogram")
                 }
