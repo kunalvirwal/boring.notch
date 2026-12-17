@@ -112,7 +112,7 @@ enum SessionPhase: String {
 }
 
 struct TimelineItem: Identifiable, Equatable {
-    enum Kind: String { case user, assistant, tool }
+    enum Kind: String { case user, assistant, tool, decision }
     let id: String
     let kind: Kind
     let text: String
@@ -190,7 +190,7 @@ struct AgentSession: Identifiable, Equatable {
         let line = item.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? item.text
         switch item.kind {
         case .user: return "You: " + line
-        case .tool: return line
+        case .tool, .decision: return line
         case .assistant: return line
         }
     }
@@ -314,8 +314,31 @@ final class AgentsState: ObservableObject {
     @Published private(set) var pending: [PendingAction] = []
     @Published private(set) var notices: [AgentNotice] = []
     @Published var selectedSessionID: String?
-    /// The row the arrow keys are on in the notch tab.
-    @Published var highlightedSessionID: String?
+    /// Where the arrow keys are in the notch tab: "a:allow", "a:deny",
+    /// "a:optN" or "a:open" on the waiting request, or "s:<session id>".
+    @Published var highlightKey: String?
+
+    var highlightedSessionID: String? {
+        guard let key = highlightKey, key.hasPrefix("s:") else { return nil }
+        return String(key.dropFirst(2))
+    }
+
+    /// The waiting request's choices, as the tab shows them, then the sessions.
+    var navigationKeys: [String] {
+        var keys: [String] = []
+        if let action = pending.first {
+            switch action.kind {
+            case .permission: keys = ["a:allow", "a:deny"]
+            case .question(let questions):
+                if questions.count == 1, !questions[0].multiSelect {
+                    keys = questions[0].options.indices.map { "a:opt\($0)" }
+                } else {
+                    keys = ["a:open"]
+                }
+            }
+        }
+        return keys + sessions.map { "s:" + $0.id }
+    }
     @Published var serverStatus = "Starting…"
     @Published var isListening = false
     @Published private(set) var serverEnabled = AgentsDefaults.enabled
@@ -365,7 +388,33 @@ final class AgentsState: ObservableObject {
         return sessions[min(max(index + offset, 0), sessions.count - 1)].id
     }
 
-    func moveHighlight(_ offset: Int) { highlightedSessionID = step(from: highlightedSessionID, by: offset) }
+    func moveHighlight(_ offset: Int) {
+        let keys = navigationKeys
+        guard !keys.isEmpty else { highlightKey = nil; return }
+        guard let current = highlightKey, let index = keys.firstIndex(of: current) else {
+            highlightKey = offset > 0 ? keys.first : keys.last
+            return
+        }
+        highlightKey = keys[min(max(index + offset, 0), keys.count - 1)]
+    }
+
+    /// Return on the highlight. Answers the request, or names the session to open.
+    func activateHighlight() -> String? {
+        guard let key = highlightKey else { return pending.first?.sessionID ?? sessions.first?.id }
+        if key.hasPrefix("s:") { return String(key.dropFirst(2)) }
+        guard let action = pending.first else { return nil }
+        switch key {
+        case "a:allow": decide(action.id, .allow)
+        case "a:deny": decide(action.id, .deny("Denied from the notch"))
+        case "a:open": return action.sessionID
+        default:
+            if key.hasPrefix("a:opt"), let index = Int(key.dropFirst(5)), case .question(let questions) = action.kind,
+               let question = questions.first, question.options.indices.contains(index) {
+                decide(action.id, .answer([question.text: question.options[index].label]))
+            }
+        }
+        return nil
+    }
 
     func moveSelection(_ offset: Int) { selectedSessionID = step(from: selectedSession?.id, by: offset) }
 
@@ -494,9 +543,28 @@ final class AgentsState: ObservableObject {
         refreshNotices(now: action.createdAt)
     }
 
-    func decide(_ id: String, _ decision: Decision) {
+    func decide(_ id: String, _ decision: Decision, timedOut: Bool = false) {
         guard let action = pending.first(where: { $0.id == id }) else { return }
         pending.removeAll { $0.id == id }
+        if highlightKey?.hasPrefix("a:") == true { highlightKey = nil }
+        // Keep what you decided in the conversation.
+        let now = Date()
+        let record: String
+        switch (decision, action.kind) {
+        case (.allow, .permission(let tool, let summary, _)):
+            record = "You allowed \(tool)" + (summary.isEmpty ? "" : ": \(summary)")
+        case (.deny, .permission(let tool, let summary, _)):
+            record = "You denied \(tool)" + (summary.isEmpty ? "" : ": \(summary)")
+        case (.answer(let answers), .question(let questions)):
+            record = "You answered: " + questions.compactMap { answers[$0.text] }.joined(separator: " · ")
+        case (.terminal, _):
+            record = timedOut ? "Not answered in time, so Claude asked in the terminal" : "Handed back to the terminal"
+        default:
+            record = "Answered"
+        }
+        withSession(action.sessionID, cwd: "", now: now) { session in
+            append(TimelineItem(id: "d-\(action.id)", kind: .decision, text: record, date: now), to: &session)
+        }
         decisions[id] = decision
         if let callbacks = waiters.removeValue(forKey: id) { callbacks.forEach { $0(decision) } }
         if pending(for: action.sessionID) == nil {
@@ -511,7 +579,7 @@ final class AgentsState: ObservableObject {
     /// The hook gave up waiting; Claude asks in the terminal now.
     func cancel(_ id: String) {
         guard pending.contains(where: { $0.id == id }) else { return }
-        decide(id, .terminal)
+        decide(id, .terminal, timedOut: true)
     }
 
     private func resolve(sessionID: String, with decision: Decision) {
@@ -823,6 +891,8 @@ private struct ActionCard: View {
     @ObservedObject var state: AgentsState
     let action: PendingAction
     let roomy: Bool
+    /// The arrow-key highlight from the notch tab, if it is on this card.
+    var highlight: String? = nil
     @State private var selections: [String: Set<String>] = [:]
     @State private var others: [String: String] = [:]
     @State private var now = Date()
@@ -837,7 +907,8 @@ private struct ActionCard: View {
             }
         }
         .padding(roomy ? 14 : 8)
-        .background(RoundedRectangle(cornerRadius: roomy ? 14 : 10, style: .continuous).fill(Color.orange.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: roomy ? 14 : 10, style: .continuous)
+            .fill(Color.orange.opacity(highlight == "a:open" ? 0.18 : 0.08)))
         .overlay(RoundedRectangle(cornerRadius: roomy ? 14 : 10, style: .continuous).strokeBorder(Color.orange.opacity(0.25)))
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
     }
@@ -870,8 +941,10 @@ private struct ActionCard: View {
             if !roomy {
                 Button("Deny") { state.decide(action.id, .deny("Denied from the notch")) }
                     .buttonStyle(PillButtonStyle(tint: .white))
-                Button("Allow") { state.decide(action.id, .allow) }
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(highlight == "a:deny" ? 0.9 : 0), lineWidth: 1.5))
+                Button(highlight == "a:allow" ? "Allow ↩" : "Allow") { state.decide(action.id, .allow) }
                     .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(highlight == "a:allow" ? 0.9 : 0), lineWidth: 1.5))
             }
         }
         if !roomy, !summary.isEmpty {
@@ -974,6 +1047,7 @@ private struct ActionCard: View {
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
             ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
                 let selected = selections[question.text]?.contains(option.label) == true
+                    || (!roomy && highlight == "a:opt\(index)")
                 Button { choose(option.label, in: question) } label: {
                     HStack(alignment: .top, spacing: 6) {
                         if numbered {
@@ -1065,7 +1139,7 @@ private struct AgentsTab: View {
                 banner("exclamationmark.triangle.fill", state.serverStatus)
             }
             if let action = state.pending.first {
-                ActionCard(state: state, action: action, roomy: false)
+                ActionCard(state: state, action: action, roomy: false, highlight: state.highlightKey)
             }
             if state.sessions.isEmpty {
                 empty
@@ -1378,6 +1452,21 @@ private struct AgentsExpanded: View {
             .font(.system(size: 11, design: .monospaced))
             .foregroundStyle(.white.opacity(0.5))
             .padding(.leading, 24)
+        case .decision:
+            HStack {
+                Spacer(minLength: 60)
+                Label {
+                    Text(item.text).lineLimit(3).truncationMode(.middle)
+                } icon: {
+                    Image(systemName: item.text.hasPrefix("You denied") ? "xmark.circle.fill"
+                          : item.text.hasPrefix("You") ? "checkmark.circle.fill" : "arrow.uturn.backward.circle")
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(item.text.hasPrefix("You denied") ? Color.red.opacity(0.85)
+                                 : item.text.hasPrefix("You") ? Color.orange : Color.white.opacity(0.5))
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.orange.opacity(item.text.hasPrefix("You") ? 0.1 : 0)))
+            }
         }
     }
 
@@ -1764,7 +1853,7 @@ final class AgentsPlugin {
         case "tab.shortcut:agents:up": state.moveHighlight(-1)
         case "tab.shortcut:agents:down": state.moveHighlight(1)
         case "tab.shortcut:agents:open":
-            if let session = state.highlightedSessionID ?? state.sessions.first?.id { expand(session: session) }
+            if let session = state.activateHighlight() { expand(session: session) }
         case testPrefix + "server-off": state.setServerEnabled(false)
         case testPrefix + "server-on": state.setServerEnabled(true)
         default:

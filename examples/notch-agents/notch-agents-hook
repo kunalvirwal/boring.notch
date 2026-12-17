@@ -27,6 +27,20 @@ PREFIX = "dev.kunalvirwal.notch-agents."
 TRANSCRIPT_TAIL_BYTES = 400 * 1024
 MAX_ITEMS = 40
 MAX_TEXT = 6000
+LOG = os.environ.get("NOTCH_AGENTS_LOG") or os.path.expanduser("~/Library/Logs/notch-agents-hook.log")
+_started = time.monotonic()
+
+
+def log(*parts):
+    """One line per step, without any message content, to diagnose setup."""
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 256 * 1024:
+            os.replace(LOG, LOG + ".1")
+        with open(LOG, "a") as handle:
+            handle.write(time.strftime("%H:%M:%S ") + f"[{os.getpid()} +{time.monotonic() - _started:.1f}s] "
+                         + " ".join(str(p) for p in parts) + "\n")
+    except OSError:
+        pass
 
 
 def read_default(key):
@@ -186,13 +200,20 @@ def ask(conn, event):
         return None
     request["session_id"] = event.get("session_id")
 
-    created = post(conn, "/request", request, timeout=3)
+    log("request", name, tool, "session", str(event.get("session_id"))[:8])
+    try:
+        created = post(conn, "/request", request, timeout=3)
+    except Exception as error:
+        log("request failed:", type(error).__name__, getattr(error, "code", ""), str(error)[:120])
+        return None
     request_id = created.get("id")
+    log("request created", request_id, "wait", created.get("waitSeconds"))
     if not request_id:
         return None
     deadline = time.monotonic() + float(created.get("waitSeconds", 120))
 
     def give_up(*_):
+        log("giving up", request_id)
         try:
             post(conn, "/cancel", {"id": request_id}, timeout=2)
         except Exception:
@@ -209,6 +230,7 @@ def ask(conn, event):
         if result.get("status") != "decided":
             continue
         decision = result.get("decision")
+        log("decided", request_id, decision)
         if decision == "allow" and name == "PermissionRequest":
             return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
         if decision == "deny" and name == "PermissionRequest":
@@ -225,14 +247,21 @@ def ask(conn, event):
 
 
 def main():
+    waiting = "--wait" in sys.argv[1:]
+    if waiting:
+        log("start --wait")
     try:
         event = json.loads(sys.stdin.read(8 * 1024 * 1024) or "{}")
     except ValueError:
+        log("bad stdin") if waiting else None
         return 0
+    if waiting:
+        log("event", event.get("hook_event_name"), event.get("tool_name"))
     if not isinstance(event, dict) or not event.get("session_id"):
         return 0
     conn = connection()
     if conn is None:
+        log("no token or port: is Boring Notch Dev's Agents extension installed?")
         return 0
     try:
         if "--wait" in sys.argv[1:]:
@@ -241,8 +270,9 @@ def main():
                 print(json.dumps(output))
         else:
             report(conn, event)
-    except Exception:
+    except Exception as error:
         # Never get in Claude's way: without an answer, Claude asks as usual.
+        log("error:", type(error).__name__, str(error)[:160])
         return 0
     return 0
 

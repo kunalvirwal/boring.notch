@@ -137,7 +137,9 @@ struct AgentsSmoke {
         try render(runtime, id: "act-" + questionID, to: renders.appendingPathComponent("5-question.png"))
         try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("6-tab-question.png"))
         try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("7-expanded-question.png"))
-        runtime.send(event: test + "decide:\(questionID):first")
+        // ↓ reaches the first option and ↩ answers with it, from the notch tab.
+        runtime.send(event: "tab.shortcut:agents:down")
+        runtime.send(event: "tab.shortcut:agents:open")
         result = try finish(process)
         let output = json(result)?["hookSpecificOutput"] as? [String: Any]
         let answers = (output?["updatedInput"] as? [String: Any])?["answers"] as? [String: String]
@@ -164,9 +166,10 @@ struct AgentsSmoke {
         try require(try runtime.activitySnapshot().activities.first?.expiresAt != nil, "Done alert expires")
         try render(runtime, id: "done-" + session, to: renders.appendingPathComponent("8-done.png"))
 
+        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("12-expanded-decisions.png"))
+
         // Arrow keys move through the sessions; Return opens the highlighted one.
         SmokeLog.commands.removeAll()
-        runtime.send(event: "tab.shortcut:agents:down")
         runtime.send(event: "tab.shortcut:agents:down")
         runtime.send(event: "tab.shortcut:agents:open")
         try settleRunLoop()
@@ -203,7 +206,8 @@ struct AgentsSmoke {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["python3", "-I", hook] + (wait ? ["--wait"] : [])
         process.environment = ["NOTCH_AGENTS_TOKEN": smokeToken, "NOTCH_AGENTS_PORT": String(port),
-                               "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+                               "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                               "NOTCH_AGENTS_LOG": FileManager.default.temporaryDirectory.appendingPathComponent("agents-smoke-hook.log").path]
         let input = Pipe(), output = Pipe()
         process.standardInput = input
         process.standardOutput = output
