@@ -9,8 +9,9 @@
   notch --dismiss upload
   notch --clear
 
-Reads NOTCH_TOKEN (required) and NOTCH_PORT (default 47474) from the
-environment. Copy both from the extension's settings ("Copy shell setup").
+Reads the port and token from ~/.config/boring-notch/notch-webhook.json, which
+Boring Notch writes when the extension starts. NOTCH_TOKEN and NOTCH_PORT, if
+set, are used instead.
 """
 
 import argparse
@@ -52,6 +53,20 @@ def read_image(source: str) -> bytes:
     return data
 
 
+CONNECTION_FILE = os.path.join(os.environ.get("BN_CONNECTION_DIR") or os.path.expanduser("~/.config/boring-notch"),
+                               "notch-webhook.json")
+
+
+def read_connection_file() -> dict:
+    """Port and token Boring Notch publishes for scripts."""
+    try:
+        with open(CONNECTION_FILE) as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="notch", description="Show a notification in the notch.")
     parser.add_argument("title", nargs="?", help="bold text beside the icon")
@@ -70,11 +85,13 @@ def main() -> int:
     parser.add_argument("--clear", action="store_true", help="remove all notifications")
     args = parser.parse_args()
 
-    token = os.environ.get("NOTCH_TOKEN")
+    connection = read_connection_file()
+    token = os.environ.get("NOTCH_TOKEN") or str(connection.get("token") or "")
     if not token:
-        print("notch: set NOTCH_TOKEN (copy it from the extension's settings)", file=sys.stderr)
+        print(f"notch: no token: start Boring Notch with the Webhook extension on (it writes {CONNECTION_FILE}), "
+              "or set NOTCH_TOKEN", file=sys.stderr)
         return 2
-    port = os.environ.get("NOTCH_PORT", "47474")
+    port = os.environ.get("NOTCH_PORT") or str(connection.get("port") or "47474")
 
     if args.clear:
         path, payload = "/clear", {}

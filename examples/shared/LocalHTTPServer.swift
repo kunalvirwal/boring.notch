@@ -251,3 +251,48 @@ enum LocalHTTPAuth {
         return tokensMatch(supplied, token)
     }
 }
+
+// MARK: - Connection file
+
+/// Publishes how to reach an extension's server in a plain file that any of
+/// the user's own programs can read: ~/.config/boring-notch/<name>.json, mode
+/// 600. Scripts, hooks and other apps read the port and token from it, so they
+/// never reach into Boring Notch's sandbox container (macOS asks before one
+/// app reads another's data) or the Keychain. BN_CONNECTION_DIR overrides the
+/// folder, for tests.
+enum ConnectionFile {
+    static var folder: URL {
+        if let override = ProcessInfo.processInfo.environment["BN_CONNECTION_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        // In the sandbox NSHomeDirectory() is the container: use the real home.
+        let home = getpwuid(getuid()).flatMap { String(validatingUTF8: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home).appendingPathComponent(".config/boring-notch", isDirectory: true)
+    }
+
+    static func url(for name: String) -> URL {
+        folder.appendingPathComponent(name + ".json")
+    }
+
+    static func write(name: String, port: UInt16, token: String) {
+        let url = url(for: name)
+        let payload: [String: Any] = [
+            "service": name,
+            "url": "http://127.0.0.1:\(port)",
+            "port": Int(port),
+            "token": token,
+        ]
+        do {
+            let folder = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            // The folder is private too, so the file is never readable by others,
+            // even in the moment before its own mode is set.
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: url, options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            NSLog("Boring Notch: couldn't write \(url.path): \(error)")
+        }
+    }
+}

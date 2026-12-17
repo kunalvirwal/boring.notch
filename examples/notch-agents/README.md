@@ -2,6 +2,8 @@
 
 A Boring Notch extension that mirrors your Claude Code sessions in the notch.
 
+![Notch Agents: a running session, a permission request, a question, a reply and Done](media/preview.gif)
+
 - **Alerts in the closed notch**: "Allow Bash?" or "Question" when Claude needs
   you, "Done" when a session finishes, and a quiet "Working" while it runs.
 - **Agents tab**: every session with its state and last message, and the
@@ -14,6 +16,14 @@ From the notch you can **approve or deny tool permissions**, **answer
 Claude's multiple-choice questions** (or type your own answer), and **reply
 when a turn ends on a question**, such as the Claude app's end-of-turn box
 with its buttons.
+
+**Message a running session** from the field under its conversation in the
+drop-down, to steer it or add something it should know. Claude reads the
+message after its current tool call, or, if the turn ends first, the `Stop`
+hook hands it over and the turn goes on. Each message shows **Queued** (with
+**Cancel**) until Claude has it, then **Sent from the notch**. If the turn is
+held on a question, the field replies to it. An idle session takes no
+messages: Claude Code can't start a turn from outside, so type in Claude.
 
 Claude Code can't type into a session that has finished, so for that last one
 the `Stop` hook holds the session open while the question shows in the notch
@@ -36,8 +46,11 @@ and Claude asks in the terminal as usual. **Answer in terminal** in the notch
 does the same at once.
 
 The server accepts only programs on this Mac, refuses browsers, and needs the
-token, which the hook reads from Boring Notch's settings. Nothing is written to
-disk: sessions live in memory and are gone when Boring Notch quits.
+token. Boring Notch writes the port and token to
+`~/.config/boring-notch/notch-agents.json` (readable only by you), and the hook
+reads them from there, so it never makes macOS ask about other apps' data.
+Nothing else is written to disk: sessions live in memory and are gone when
+Boring Notch quits.
 
 ## Set up
 
@@ -49,17 +62,61 @@ disk: sessions live in memory and are gone when Boring Notch quits.
    ln -s "$PWD/examples/notch-agents/notch-agents-hook" ~/.local/bin/notch-agents-hook
    ```
 
-3. Add the hooks in [`claude-hooks.json`](claude-hooks.json) to
-   `~/.claude/settings.json` (for every project) or a project's
-   `.claude/settings.json`. If the file already has a `"hooks"` object, add
-   these events to it rather than replacing it. **Copy Claude Code Hooks** in
-   the extension's settings copies the same JSON.
+3. Add the hooks in [`claude-hooks.json`](claude-hooks.json) to Claude Code's
+   settings: `~/.claude/settings.json` for every project, or a project's
+   `.claude/settings.json`. From the repository root, this merges them into
+   `~/.claude/settings.json`, keeps your other settings and hooks, saves a
+   backup as `settings.json.bak`, and is safe to run twice:
+
+   ```sh
+   python3 - <<'PY'
+   import json, os, shutil
+   path = os.path.expanduser("~/.claude/settings.json")
+   new = json.load(open("examples/notch-agents/claude-hooks.json"))["hooks"]
+   settings = json.load(open(path)) if os.path.exists(path) else {}
+   if os.path.exists(path):
+       shutil.copy(path, path + ".bak")
+   hooks = settings.setdefault("hooks", {})
+   for event, groups in new.items():
+       existing = hooks.setdefault(event, [])
+       existing.extend(g for g in groups if g not in existing)
+   os.makedirs(os.path.dirname(path), exist_ok=True)
+   with open(path, "w") as handle:
+       json.dump(settings, handle, indent=2)
+   print("Notch Agents hooks added to", path)
+   PY
+   ```
+
+   Or merge by hand: if the file already has a `"hooks"` object, add each
+   event's entries to it rather than replacing it. **Copy Claude Code Hooks**
+   in the extension's settings copies the same JSON.
 4. Start a new Claude Code session. Hooks load when a session starts.
+
+What each hook does:
+
+| Event | Hook | Why |
+| --- | --- | --- |
+| `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Notification`, `StopFailure`, `SessionEnd` | `notch-agents-hook` (async) | Reports what the session is doing; Claude never waits |
+| `PreToolUse` | `notch-agents-hook` (async) | Reports the tool about to run |
+| `PostToolUse`, `UserPromptSubmit` | `notch-agents-hook --inbox` | Hands Claude messages you sent from the notch; answers at once when there are none |
+| `PreToolUse` with matcher `AskUserQuestion` | `notch-agents-hook --wait` | Shows Claude's question in the notch and returns your answer |
+| `PermissionRequest` | `notch-agents-hook --wait` | Shows Allow / Deny in the notch |
+| `Stop` | `notch-agents-hook` (async) and `notch-agents-hook --wait` | Marks the turn Done; hands over a message still queued, so the turn goes on; if the turn ended with a question, holds it briefly so you can reply from the notch |
+
+The hook reads the port and token from `~/.config/boring-notch/notch-agents.json`,
+so nothing else needs configuring. `NOTCH_AGENTS_TOKEN` and `NOTCH_AGENTS_PORT`
+override it if set.
+
+When you reinstall the extension from its ZIP, macOS may say
+"dev.kunalvirwal.notch-agents.bnplugin Not Opened": click **Done** (not Move to
+Bin), then see [local-release-extensions.md](../../docs/local-release-extensions.md).
 
 The reporting hooks run in the background (`"async": true`), so Claude never
 waits for them. Only `PermissionRequest`, the `AskUserQuestion` `PreToolUse`
 hook and the `Stop --wait` hook wait, and only while a request is showing in
-the notch.
+the notch. The `--inbox` hooks run in the foreground so their message reaches
+Claude, but only ask the extension once and return (a few tens of
+milliseconds per tool call).
 
 ## Build and test
 
@@ -79,5 +136,6 @@ All endpoints take JSON and need `Authorization: Bearer <token>`.
 | `POST /event` | `event`, `session_id`, `cwd`, `title`, `prompt`, `tool_summary`, `last_assistant_message`, `message`, `notification_type`, `messages` (`id`, `role` user/assistant/tool, `text`, `ts`) | `{"ok":true}` |
 | `POST /request` | `session_id`, `kind` (`permission` with `tool_name`, `tool_summary`, `tool_detail`; `question` with `questions`; or `reply` with `question`, `choices`) | `{"id", "waitSeconds"}` |
 | `POST /wait` | `{"id"}`, answers within 25 s | `{"status":"pending"}` or `{"status":"decided","decision":"allow"/"deny"/"answer"/"reply"/"terminal", "message", "answers", "text"}` |
+| `POST /inbox` | `{"session_id"}` | `{"messages": [...]}`: the messages queued for the session, handed over once |
 | `POST /cancel` | `{"id"}` | withdraws a request |
 | `GET /health` | none, no token | `{"ok":true}` |

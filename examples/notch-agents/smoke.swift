@@ -59,7 +59,7 @@ struct AgentsSmoke {
         // Tabs: regular, compact and the drop-down; ⌘E opens it.
         let tabs = try runtime.tabSnapshot()
         try require(tabs.tabs.first?.supports(.expanded) == true && tabs.tabs.first?.supports(.compact) == true, "tab offers expanded")
-        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E", "⌘1", "⌘2", "↑", "↓", "↩"], "tab declares ⌘E, ⌘1, ⌘2 and arrow keys")
+        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E", "⌘1", "⌘2", "↑", "↓", "←", "→", "⇥", "↩"], "tab declares ⌘E, ⌘1, ⌘2, arrows, Tab and Return")
         runtime.send(event: "tab.shortcut:agents:expand")
         try settleRunLoop()
         try require(SmokeLog.commands.contains("tab.expand:agents=1"), "⌘E asks the host to expand")
@@ -93,6 +93,29 @@ struct AgentsSmoke {
                     "reporting hooks print nothing")
         try require(waitFor { (try? runtime.activitySnapshot().activities.map(\.id)) == ["working"] }, "working alert while Claude works")
         try render(runtime, id: "working", to: renders.appendingPathComponent("1-working.png"))
+
+        // Messages typed in the drop-down while Claude works reach it after its next tool call.
+        try require(try runHook(hook, event("PostToolUse", ["tool_name": "Read"]), flag: "--inbox").output.isEmpty,
+                    "no message: the inbox hook prints nothing")
+        runtime.send(event: test + "message:\(session):Use the existing auth helper instead")
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("15-expanded-message-queued.png"))
+        var steered = json(try runHook(hook, event("PostToolUse", ["tool_name": "Read"]), flag: "--inbox").output)?["hookSpecificOutput"] as? [String: Any]
+        try require(steered?["hookEventName"] as? String == "PostToolUse"
+                    && (steered?["additionalContext"] as? String)?.hasSuffix("Use the existing auth helper instead") == true,
+                    "a queued message reaches Claude after its next tool call")
+        try require(try runHook(hook, event("PostToolUse", ["tool_name": "Read"]), flag: "--inbox").output.isEmpty,
+                    "a message is delivered once")
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("16-expanded-message-sent.png"))
+        // One that's still queued when Claude stops keeps the turn going.
+        runtime.send(event: test + "message:\(session):Also add a test")
+        let stopped = json(try runHook(hook, event("Stop", ["last_assistant_message": "Done."]), wait: true).output)
+        try require(stopped?["decision"] as? String == "block" && (stopped?["reason"] as? String)?.hasSuffix("Also add a test") == true,
+                    "a message queued at the end of a turn continues it")
+        // A prompt typed in Claude picks up anything left over.
+        runtime.send(event: test + "message:\(session):And keep it short")
+        steered = json(try runHook(hook, event("UserPromptSubmit", ["prompt": "go on"]), flag: "--inbox").output)?["hookSpecificOutput"] as? [String: Any]
+        try require((steered?["additionalContext"] as? String)?.hasSuffix("And keep it short") == true,
+                    "your next prompt carries a leftover message")
 
         // A permission request, answered Allow in the notch.
         let bash: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "npm test -- --watch=false",
@@ -137,8 +160,8 @@ struct AgentsSmoke {
         try render(runtime, id: "act-" + questionID, to: renders.appendingPathComponent("5-question.png"))
         try renderTab(runtime, .regular, CGSize(width: 578, height: 184), renders.appendingPathComponent("6-tab-question.png"))
         try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("7-expanded-question.png"))
-        // ↓ reaches the first option and ↩ answers with it, from the notch tab.
-        runtime.send(event: "tab.shortcut:agents:down")
+        // Two choices sit side by side in the tab: → reaches the first and ↩ answers with it.
+        runtime.send(event: "tab.shortcut:agents:right")
         runtime.send(event: "tab.shortcut:agents:open")
         result = try finish(process)
         let output = json(result)?["hookSpecificOutput"] as? [String: Any]
@@ -235,6 +258,25 @@ struct AgentsSmoke {
             .write(to: appFile, atomically: false, encoding: .utf8)
         result = try finish(process)
         try require(result.isEmpty && Date().timeIntervalSince(queued) < 4, "replying in Claude releases the hold")
+
+        // Typing in the message field while a turn is held replies to its question.
+        var typed = event("Stop", ["last_assistant_message": "Shall I deploy it too?"])
+        typed["transcript_path"] = plainFile.path
+        process = try startHook(hook, typed, wait: true)
+        guard waitForPending(runtime) != nil else { throw SmokeFailure.failed("held turn for a typed reply") }
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("17-expanded-message-reply.png"))
+        runtime.send(event: test + "message:\(session):Not yet, wait for review")
+        let typedReply = json(try finish(process))
+        try require(typedReply?["reason"] as? String == "The user replied from the notch: Not yet, wait for review",
+                    "the message field answers a held question")
+        // Once the turn has ended, the field takes nothing more.
+        try require(try runHook(hook, event("Stop", ["last_assistant_message": "Holding off."])).status == 0, "turn ends")
+        try require(waitFor { (try? runtime.activitySnapshot().activities.contains { $0.id == "done-" + session }) == true },
+                    "Done after the reply")
+        runtime.send(event: test + "message:\(session):too late")
+        try require((try http("POST", "/inbox", body: #"{"session_id":"\#(session)"}"#).json["messages"] as? [Any])?.isEmpty == true,
+                    "an idle session queues no messages")
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("18-expanded-message-idle.png"))
         try require(waitFor { (try? runtime.activitySnapshot().activities.contains { $0.id.hasPrefix("act-") }) == false },
                     "the notch withdraws the question")
 
@@ -271,10 +313,11 @@ struct AgentsSmoke {
     // MARK: Hook processes
 
     @MainActor
-    static func startHook(_ hook: String, _ event: [String: Any], wait: Bool, port: UInt16 = smokePort) throws -> Process {
+    static func startHook(_ hook: String, _ event: [String: Any], wait: Bool, flag: String? = nil,
+                          port: UInt16 = smokePort) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-I", hook] + (wait ? ["--wait"] : [])
+        process.arguments = ["python3", "-I", hook] + (wait ? ["--wait"] : []) + (flag.map { [$0] } ?? [])
         process.environment = ["NOTCH_AGENTS_TOKEN": smokeToken, "NOTCH_AGENTS_PORT": String(port),
                                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                                "NOTCH_AGENTS_LOG": FileManager.default.temporaryDirectory.appendingPathComponent("agents-smoke-hook.log").path]
@@ -298,9 +341,9 @@ struct AgentsSmoke {
     }
 
     @MainActor
-    static func runHook(_ hook: String, _ event: [String: Any], wait: Bool = false,
+    static func runHook(_ hook: String, _ event: [String: Any], wait: Bool = false, flag: String? = nil,
                         port: UInt16 = smokePort) throws -> (status: Int32, output: String) {
-        let process = try startHook(hook, event, wait: wait, port: port)
+        let process = try startHook(hook, event, wait: wait, flag: flag, port: port)
         let output = try finish(process)
         return (process.terminationStatus, output)
     }

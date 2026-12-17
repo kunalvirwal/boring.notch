@@ -26,4 +26,4 @@ xcrun swiftc -swift-version 5 -D DEBUG -parse-as-library \
   "$source/Extensions/ExtensionTabRegistry.swift" \
   "$source/Extensions/ExtensionTab.swift" \
   smoke.swift -o "$scratch/notch-webhook-smoke"
-BN_ALLOW_DEVELOPMENT_EXTENSIONS=1 "$scratch/notch-webhook-smoke" "$bundle" "$renders"
+BN_CONNECTION_DIR="$scratch/config" BN_ALLOW_DEVELOPMENT_EXTENSIONS=1 "$scratch/notch-webhook-smoke" "$bundle" "$renders"

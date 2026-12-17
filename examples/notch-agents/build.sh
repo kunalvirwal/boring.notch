@@ -28,7 +28,7 @@ sdk="$(xcrun --sdk macosx --show-sdk-path)"
 for arch in arm64 x86_64; do
   xcrun swiftc -swift-version 5 -strict-concurrency=complete -O -emit-library \
     -module-name NotchAgents -sdk "$sdk" -target "$arch-apple-macos14.0" \
-    NotchAgents.swift ../shared/LocalHTTPServer.swift -o "$staging/NotchAgents-$arch"
+    NotchAgents.swift ../shared/LocalHTTPServer.swift ../shared/StatusBadge.swift -o "$staging/NotchAgents-$arch"
 done
 lipo -create "$staging/NotchAgents-arm64" "$staging/NotchAgents-x86_64" \
   -output "$bundle/Contents/MacOS/NotchAgents"

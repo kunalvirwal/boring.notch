@@ -141,6 +141,17 @@ read the [packaging and C ABI guide](docs/extensions.md), publish through the [S
 
 The focused host and installer tests run with `swift test --jobs 4`; the app still builds with Xcode.
 
+### This fork's extensions
+
+| | |
+| --- | --- |
+| **[Notch Agents](examples/notch-agents)**: see what your Claude Code sessions are doing, and answer permissions, questions and end-of-turn replies from the notch. Needs a few [Claude Code hooks](examples/notch-agents/README.md#set-up). | ![Notch Agents](examples/notch-agents/media/preview.gif) |
+| **[Notch Webhook](examples/notch-webhook)**: show notifications from any script with the [`notch` command](examples/notch-webhook/README.md#the-notch-command), with icons, app logos, colours and progress rings. | ![Notch Webhook](examples/notch-webhook/media/preview.gif) |
+
+Both write their port and token to `~/.config/boring-notch/` (readable only by
+you), so the hook and the `notch` command connect without any setup or macOS
+prompts.
+
 ## Building from Source
 
 ### Prerequisites

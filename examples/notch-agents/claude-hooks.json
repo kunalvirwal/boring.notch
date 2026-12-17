@@ -31,6 +31,15 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "\"$HOME/.local/bin/notch-agents-hook\" --inbox",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -113,6 +122,15 @@
           {
             "async": true,
             "command": "\"$HOME/.local/bin/notch-agents-hook\"",
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "\"$HOME/.local/bin/notch-agents-hook\" --inbox",
+            "timeout": 10,
             "type": "command"
           }
         ]

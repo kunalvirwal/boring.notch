@@ -9,11 +9,15 @@ stdin. It reports what the session is doing to the extension on 127.0.0.1.
   notch-agents-hook --wait   for PermissionRequest and AskUserQuestion: show
                              the request in the notch and wait for your answer;
                              for Stop: if the turn ended with a question, hold
-                             the session briefly so you can reply from the notch
+                             the session briefly so you can reply from the notch;
+                             first, hand Claude any message sent from the notch
+  notch-agents-hook --inbox  for PostToolUse and UserPromptSubmit: hand Claude
+                             any message you sent from the notch while it works
 
 It never decides anything itself. If Boring Notch isn't running, the request
 fails, or nobody answers in time, it prints nothing and Claude asks in the
-terminal as usual. The token is read from Boring Notch's settings.
+terminal as usual. The port and token are read from
+~/.config/boring-notch/notch-agents.json, which Boring Notch writes.
 """
 
 import hashlib
@@ -21,17 +25,19 @@ import json
 import os
 import signal
 import socket
-import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
-DOMAIN = "dev.kunalvirwal.boringnotch"
-PREFIX = "dev.kunalvirwal.notch-agents."
 TRANSCRIPT_TAIL_BYTES = 400 * 1024
 MAX_ITEMS = 40
 MAX_TEXT = 6000
+# What Claude reads before a message from the notch. The extension shows the
+# message itself, so the transcript copy is left out of the conversation.
+REPLY_PREFIX = "The user replied from the notch: "
+MESSAGE_PREFIX = "The user sent this message from the notch while you were working. Treat it as if they had typed it:"
+NOTCH_MARKERS = (REPLY_PREFIX.strip(), MESSAGE_PREFIX.split(".")[0])
 LOG = os.environ.get("NOTCH_AGENTS_LOG") or os.path.expanduser("~/Library/Logs/notch-agents-hook.log")
 _started = time.monotonic()
 
@@ -48,19 +54,27 @@ def log(*parts):
         pass
 
 
-def read_default(key):
+CONNECTION_FILE = os.path.join(os.environ.get("BN_CONNECTION_DIR") or os.path.expanduser("~/.config/boring-notch"),
+                               "notch-agents.json")
+
+
+def read_connection_file():
+    """Port and token Boring Notch publishes for hooks and other apps."""
     try:
-        result = subprocess.run(["defaults", "read", DOMAIN, PREFIX + key],
-                                capture_output=True, text=True, timeout=3)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    value = result.stdout.strip()
-    return value if result.returncode == 0 and value else None
+        with open(CONNECTION_FILE) as handle:
+            data = json.load(handle)
+        return str(data.get("token") or "") or None, str(data.get("port") or "") or None
+    except (OSError, ValueError, AttributeError):
+        return None, None
 
 
 def connection():
-    token = os.environ.get("NOTCH_AGENTS_TOKEN") or read_default("token")
-    port = os.environ.get("NOTCH_AGENTS_PORT") or read_default("port") or "47475"
+    # Environment first, then the shared file. Never Boring Notch's own
+    # settings: they sit in its sandbox, and reading them makes macOS ask
+    # whether Claude may access data from other apps.
+    file_token, file_port = read_connection_file()
+    token = os.environ.get("NOTCH_AGENTS_TOKEN") or file_token
+    port = os.environ.get("NOTCH_AGENTS_PORT") or file_port or "47475"
     if not token or not port.isdigit():
         return None
     return token, int(port)
@@ -164,6 +178,8 @@ def transcript_items(path):
                 # Skip injected context such as <system-reminder> and commands.
                 if not text or text.startswith("<"):
                     continue
+                if kind == "user" and any(marker in text for marker in NOTCH_MARKERS):
+                    continue
                 items.append({"id": item_id, "role": "user" if kind == "user" else "assistant",
                               "text": clip(text), "ts": ts})
             elif block.get("type") == "tool_use" and kind == "assistant":
@@ -264,6 +280,37 @@ def report(conn, event):
     post(conn, "/event", payload, timeout=3)
 
 
+# ------------------------------------------------------------------- inbox
+
+def take_messages(conn, session_id):
+    """Messages you sent from the notch that Claude hasn't had yet."""
+    try:
+        result = post(conn, "/inbox", {"session_id": session_id}, timeout=2)
+    except Exception as error:
+        log("inbox failed:", type(error).__name__, getattr(error, "code", ""))
+        return []
+    messages = [m.strip() for m in result.get("messages") or [] if isinstance(m, str) and m.strip()]
+    if messages:
+        log("inbox", len(messages), "message(s) for session", str(session_id)[:8])
+    return messages
+
+
+def message_text(messages):
+    return MESSAGE_PREFIX + "\n\n" + "\n\n".join(clip(m, 4000) for m in messages)
+
+
+def inbox(conn, event):
+    """After a tool call or with your next prompt: Claude reads the messages
+    as context and carries on with them in mind."""
+    name = event.get("hook_event_name")
+    if name not in ("PostToolUse", "UserPromptSubmit"):
+        return None
+    messages = take_messages(conn, event.get("session_id"))
+    if not messages:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": message_text(messages)}}
+
+
 # -------------------------------------------------------------------- wait
 
 def ask(conn, event):
@@ -279,6 +326,11 @@ def ask(conn, event):
         request = {"kind": "permission", "tool_name": tool,
                    "tool_summary": tool_summary(tool, tool_input), "tool_detail": tool_detail(tool, tool_input)}
     elif name == "Stop":
+        # A message sent while Claude worked: blocking the stop hands it over
+        # as Claude's next instruction, so the turn goes on.
+        messages = take_messages(conn, event.get("session_id"))
+        if messages:
+            return {"decision": "block", "reason": message_text(messages)}
         question, choices, source = end_of_turn_question(event.get("transcript_path"), event.get("last_assistant_message"))
         if not question:
             log("stop without a question: not holding")
@@ -369,7 +421,7 @@ def ask(conn, event):
         if decision == "reply" and name == "Stop" and isinstance(result.get("text"), str) and result["text"].strip():
             # Blocking the stop hands Claude your reply as its next instruction.
             return {"decision": "block",
-                    "reason": "The user replied from the notch: " + clip(result["text"].strip(), 4000)}
+                    "reason": REPLY_PREFIX + clip(result["text"].strip(), 4000)}
         return None  # "terminal", or a decision that doesn't fit this event
     give_up("timeout")
     return None
@@ -393,7 +445,11 @@ def main():
         log("no token or port: is Boring Notch Dev's Agents extension installed?")
         return 0
     try:
-        if "--wait" in sys.argv[1:]:
+        if "--inbox" in sys.argv[1:]:
+            output = inbox(conn, event)
+            if output is not None:
+                print(json.dumps(output))
+        elif "--wait" in sys.argv[1:]:
             output = ask(conn, event)
             if output is not None:
                 print(json.dumps(output))

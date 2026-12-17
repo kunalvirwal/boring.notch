@@ -4,6 +4,8 @@ A Boring Notch extension that lets scripts on your Mac show notifications in the
 notch: an icon or app logo, a coloured title, a message, and an optional progress
 ring. It also adds a **Webhook** tab listing recent notifications.
 
+![Notch Webhook: notifications from scripts, then the Webhook tab](media/preview.gif)
+
 ```sh
 notch "Build done" "api in 42s" --icon checkmark --color green --title-color green
 notch "Claude" "needs approval" --app Claude --title-color "#D97757"
@@ -22,7 +24,9 @@ so only programs on this Mac can reach it, never other devices on your network.
   (49152+), so the system never hands it to another app. Change it in the
   extension's settings if you need to.
 - **Every request needs the token** (`Authorization: Bearer <token>`), a random
-  64-character value created on first run. Copy it from the extension's settings.
+  64-character value created on first run. The `notch` command reads it from
+  `~/.config/boring-notch/notch-webhook.json`; you can also copy it from the
+  extension's settings.
 - **Browsers are refused**: requests with an `Origin` header, or a `Host` other
   than `127.0.0.1`/`localhost`, get 403. A web page cannot post to it.
 - Limits: 512 KB bodies, 256 KB images, 120-byte titles, 500-byte messages,
@@ -51,13 +55,18 @@ Restart Boring Notch after replacing an installed build.
 
 ## Set up your shell
 
-In the extension's settings, press **Copy shell setup** and paste it into your
-`~/.zshrc`:
+Nothing to export. When the extension starts, Boring Notch writes the port and
+token to `~/.config/boring-notch/notch-webhook.json` (readable only by you), and
+the `notch` command reads them from there, so it never triggers a macOS prompt
+and picks up a regenerated token by itself. Your own scripts can read the same
+file:
 
 ```sh
-export NOTCH_TOKEN=…
-export NOTCH_PORT=47474
+python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/boring-notch/notch-webhook.json")))["token"])'
 ```
+
+`NOTCH_TOKEN` and `NOTCH_PORT` still override the file if set (**Copy shell
+setup** in the extension's settings gives both).
 
 Then put the `notch` script on your `PATH`, for example in `~/.local/bin`:
 
@@ -118,4 +127,5 @@ inside Boring Notch:
   is disabled, uninstalled or updated.
 
 Settings (on/off, port, default duration, token) are kept in Boring Notch's
-preferences, so they survive restarts.
+preferences, so they survive restarts. The port and token are also copied to
+`~/.config/boring-notch/notch-webhook.json` for scripts.

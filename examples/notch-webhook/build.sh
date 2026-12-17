@@ -28,7 +28,7 @@ sdk="$(xcrun --sdk macosx --show-sdk-path)"
 for arch in arm64 x86_64; do
   xcrun swiftc -swift-version 5 -strict-concurrency=complete -O -emit-library \
     -module-name NotchWebhook -sdk "$sdk" -target "$arch-apple-macos14.0" \
-    NotchWebhook.swift ../shared/LocalHTTPServer.swift -o "$staging/NotchWebhook-$arch"
+    NotchWebhook.swift ../shared/LocalHTTPServer.swift ../shared/StatusBadge.swift -o "$staging/NotchWebhook-$arch"
 done
 lipo -create "$staging/NotchWebhook-arm64" "$staging/NotchWebhook-x86_64" \
   -output "$bundle/Contents/MacOS/NotchWebhook"

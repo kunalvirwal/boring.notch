@@ -65,7 +65,13 @@ enum WebhookDefaults {
         }
         let token = bytes.map { String(format: "%02x", $0) }.joined()
         UserDefaults.standard.set(token, forKey: tokenKey)
+        publishConnection(token: token)
         return token
+    }
+
+    /// Writes ~/.config/boring-notch/notch-webhook.json for the notch command and scripts.
+    static func publishConnection(token: String? = nil) {
+        ConnectionFile.write(name: "notch-webhook", port: port, token: token ?? self.token)
     }
 
     static func isValidToken(_ value: String) -> Bool {
@@ -537,7 +543,8 @@ private struct InboxTab: View {
                 .foregroundStyle(.white.opacity(0.9))
                 .frame(width: 22, height: 22)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.white.opacity(0.1)))
-            Text("Webhook").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+            // Title and badge sized and placed like Agents and Homelab.
+            Text("Webhook").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
             if !state.history.isEmpty {
                 Text("\(state.history.count)")
                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -545,8 +552,8 @@ private struct InboxTab: View {
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(.white.opacity(0.08)))
             }
-            Spacer(minLength: 6)
             statusPill
+            Spacer(minLength: 6)
             if !state.history.isEmpty {
                 Button { state.clearHistory() } label: {
                     HStack(spacing: 5) {
@@ -573,25 +580,16 @@ private struct InboxTab: View {
         state.serverEnabled && !state.isListening && state.serverStatus != "Starting…"
     }
 
+    /// The shared badge (examples/shared/StatusBadge.swift), so Webhook matches Agents and Homelab.
     private var statusPill: some View {
-        let (label, color): (String, Color) = {
-            if !state.serverEnabled { return ("Off", .gray) }
-            if state.isListening { return ("Live", .green) }
-            return hasError ? ("Error", .orange) : ("Starting", .yellow)
+        let (label, tone): (String, StatusBadgeTone) = {
+            if !state.serverEnabled { return ("Off", .off) }
+            if state.isListening { return ("Live", .live) }
+            return hasError ? ("Error", .error) : ("Starting", .pending)
         }()
-        return HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
-                .shadow(color: color.opacity(state.isListening ? 0.7 : 0), radius: 3)
-            Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.85))
-            if state.isListening, !compact {
-                Text(verbatim: ":\(WebhookDefaults.port)")
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.45))
-            }
-        }
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(Capsule().fill(.white.opacity(0.06)))
-        .help(state.serverStatus)
+        return StatusBadge(label: label, tone: tone,
+                           detail: state.isListening && !compact ? ":\(WebhookDefaults.port)" : nil)
+            .help(state.serverStatus)
     }
 
     private func banner(_ symbol: String, _ text: String, _ tint: Color) -> some View {
@@ -890,7 +888,7 @@ final class WebhookPlugin {
             return
         }
         let port = WebhookDefaults.port
-        _ = WebhookDefaults.token  // create the token on first start
+        WebhookDefaults.publishConnection()  // creates the token on first start
         let state = self.state
         let server = LocalHTTPServer(label: "dev.kunalvirwal.notch-webhook.server", 
             handler: { request, reply in

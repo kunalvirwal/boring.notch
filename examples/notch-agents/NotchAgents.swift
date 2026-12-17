@@ -78,7 +78,13 @@ enum AgentsDefaults {
         precondition(status == errSecSuccess, "SecRandomCopyBytes failed")
         let token = bytes.map { String(format: "%02x", $0) }.joined()
         UserDefaults.standard.set(token, forKey: tokenKey)
+        publishConnection(token: token)
         return token
+    }
+
+    /// Writes ~/.config/boring-notch/notch-agents.json for hooks and scripts.
+    static func publishConnection(token: String? = nil) {
+        ConnectionFile.write(name: "notch-agents", port: port, token: token ?? self.token)
     }
 }
 
@@ -109,11 +115,21 @@ enum SessionPhase: String {
 }
 
 struct TimelineItem: Identifiable, Equatable {
-    enum Kind: String { case user, assistant, tool, decision }
+    /// `message` is one you sent from the notch, with its delivery status.
+    enum Kind: String { case user, assistant, tool, decision, message }
+    /// Where a message sent from the notch is.
+    enum Delivery: Equatable {
+        /// Waiting for the agent's next step: after a tool call, or the end of its turn.
+        case queued
+        case delivered
+        /// The session ended first.
+        case notDelivered
+    }
     let id: String
     let kind: Kind
     let text: String
     let date: Date
+    var delivery: Delivery? = nil
 }
 
 struct QuestionOption: Equatable {
@@ -205,7 +221,7 @@ struct AgentSession: Identifiable, Equatable {
         guard let item = timeline.last else { return "No messages yet" }
         let line = item.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? item.text
         switch item.kind {
-        case .user: return "› " + line
+        case .user, .message: return "› " + line
         case .tool, .decision: return line
         case .assistant: return line
         }
@@ -260,6 +276,9 @@ enum Limits {
     static let maximumPending = 16
     static let maximumQuestions = 4
     static let maximumOptions = 8
+    /// Messages waiting for one session's next step.
+    static let maximumQueued = 8
+    static let maximumMessage = 4_000
     static let idleAfter: TimeInterval = 30 * 60
     static let forgetEndedAfter: TimeInterval = 60 * 60
     static let finishedNoticeSeconds: TimeInterval = 8
@@ -316,6 +335,7 @@ struct EventPayload {
         messages = ((object["messages"] as? [[String: Any]]) ?? []).prefix(60).compactMap { item in
             guard let id = item["id"] as? String, id.count <= 160,
                   let role = (item["role"] as? String).flatMap(TimelineItem.Kind.init(rawValue:)),
+                  [.user, .assistant, .tool].contains(role),
                   let text = item["text"] as? String, !text.isEmpty else { return nil }
             let date = (item["ts"] as? String).flatMap { formatter.date(from: $0) } ?? Date()
             return TimelineItem(id: id, kind: role, text: Limits.clip(text), date: date)
@@ -379,6 +399,10 @@ final class AgentsState: ObservableObject {
     /// The option the arrow keys are on in the selected request. Nothing is
     /// highlighted until you press an arrow, so a stray Return can't approve.
     @Published var optionCursor: Int?
+    /// Whether the drop-down's reply field has the keyboard. The arrow keys
+    /// reach it after the last choice, and picking "Type a reply…" opens the
+    /// drop-down with it focused.
+    @Published var replyFocused = false
     /// Requests already answered, newest first, for the Needs input list.
     @Published private(set) var resolved: [ResolvedRequest] = []
 
@@ -401,6 +425,12 @@ final class AgentsState: ObservableObject {
     /// isn't held for the same question again.
     private var seenSources: [String] = []
     private var waiters: [String: [(Decision?) -> Void]] = [:]
+    /// Messages sent from the notch that the session's hook hasn't collected
+    /// yet, by session, oldest first: (timeline item id, text).
+    private var outbox: [String: [(id: String, text: String)]] = [:]
+    /// Whether the drop-down's message field has the keyboard, so the arrow
+    /// keys move its cursor instead of the session list.
+    @Published var composerFocused = false
 
     func setServerEnabled(_ enabled: Bool) {
         guard isAvailable, enabled != serverEnabled else { return }
@@ -513,6 +543,8 @@ final class AgentsState: ObservableObject {
                 decide(action.id, decision)
                 return nil
             }
+            if case .reply = action.kind { replyFocused = true }
+            optionCursor = nil
             return action.sessionID
         }
         return sessionCursor ?? sessions.first?.id
@@ -521,6 +553,43 @@ final class AgentsState: ObservableObject {
     func setMode(_ mode: Mode) {
         self.mode = mode
         optionCursor = nil
+        replyFocused = false
+    }
+
+    /// ↑ and ↓ in the drop-down's Needs input view: down through the selected
+    /// request's choices, then its reply field, then on to the next request;
+    /// up the same way back. Permissions and multi-question forms have no list
+    /// to walk, so there the arrows move between requests.
+    func moveThroughRequest(_ offset: Int) {
+        guard let action = selectedRequest else { return }
+        if case .permission = action.kind { moveRequest(offset); return }
+        if case .question(let questions) = action.kind, questions.count != 1 || questions.contains(where: \.multiSelect) {
+            moveRequest(offset)
+            return
+        }
+        // The drop-down shows the reply field in place of "Type a reply…".
+        let count = options(for: action).filter { $0.decision != nil }.count
+        if offset > 0 {
+            if replyFocused {
+                if pending.last?.id != action.id { moveRequest(1) }
+            } else if let cursor = optionCursor, cursor < count - 1 {
+                optionCursor = cursor + 1
+            } else if optionCursor == nil, count > 0 {
+                optionCursor = 0
+            } else {
+                optionCursor = nil
+                replyFocused = true
+            }
+        } else {
+            if replyFocused {
+                replyFocused = false
+                if count > 0 { optionCursor = count - 1 } else { moveRequest(-1) }
+            } else if let cursor = optionCursor, cursor > 0 {
+                optionCursor = cursor - 1
+            } else if pending.first?.id != action.id {
+                moveRequest(-1)
+            }
+        }
     }
 
     /// Selects the waiting request before or after the current one.
@@ -530,6 +599,7 @@ final class AgentsState: ObservableObject {
         let index = selectedRequest.flatMap { ids.firstIndex(of: $0.id) } ?? (offset > 0 ? -1 : ids.count)
         selectedRequestID = ids[min(max(index + offset, 0), ids.count - 1)]
         optionCursor = nil
+        replyFocused = false
     }
 
     /// Tab: between Sessions and Needs input.
@@ -597,7 +667,10 @@ final class AgentsState: ObservableObject {
                 break
             }
         }
-        if payload.event == "SessionEnd" { resolve(sessionID: payload.sessionID, with: .terminal) }
+        if payload.event == "SessionEnd" {
+            resolve(sessionID: payload.sessionID, with: .terminal)
+            dropOutbox(payload.sessionID, now: now)
+        }
         // Claude used the tool: its permission or question was answered in Claude.
         if payload.event == "PostToolUse", let tool = payload.toolSummary?.components(separatedBy: " · ").first {
             for action in pending where action.sessionID == payload.sessionID {
@@ -655,6 +728,7 @@ final class AgentsState: ObservableObject {
 
     func forget(_ sessionID: String) {
         resolve(sessionID: sessionID, with: .terminal)
+        outbox.removeValue(forKey: sessionID)
         sessions.removeAll { $0.id == sessionID }
         notices.removeAll { $0.sessionID == sessionID }
         if selectedSessionID == sessionID { selectedSessionID = nil }
@@ -664,6 +738,81 @@ final class AgentsState: ObservableObject {
     func clearEnded() {
         sessions.removeAll { $0.phase == .ended }
         refreshNotices()
+    }
+
+    // MARK: Messages from the notch
+
+    /// What sending a message to a session does now.
+    enum MessageRoute: Equatable {
+        /// The turn ended on a question that is being held: the message is the reply.
+        case reply
+        /// The agent is working: it gets the message after its current step.
+        case queue
+        /// Nothing is running to take it.
+        case unavailable
+    }
+
+    func messageRoute(for sessionID: String) -> MessageRoute {
+        guard isAvailable, serverEnabled, let session = session(id: sessionID) else { return .unavailable }
+        if let action = pending(for: sessionID), case .reply = action.kind { return .reply }
+        switch session.phase {
+        case .working, .waiting: return .queue
+        case .finished, .idle, .ended: return .unavailable
+        }
+    }
+
+    func queuedCount(for sessionID: String) -> Int { outbox[sessionID]?.count ?? 0 }
+
+    /// Sends a message typed in the drop-down to a session. Returns whether it
+    /// was taken.
+    @discardableResult
+    func sendMessage(_ raw: String, to sessionID: String, now: Date = Date()) -> Bool {
+        let text = Limits.clip(raw.trimmingCharacters(in: .whitespacesAndNewlines), Limits.maximumMessage)
+        guard !text.isEmpty else { return false }
+        switch messageRoute(for: sessionID) {
+        case .unavailable:
+            return false
+        case .reply:
+            guard let action = pending(for: sessionID) else { return false }
+            decide(action.id, .reply(text))
+            return true
+        case .queue:
+            guard queuedCount(for: sessionID) < Limits.maximumQueued else { return false }
+            let id = "m-" + UUID().uuidString.lowercased().prefix(12)
+            outbox[sessionID, default: []].append((String(id), text))
+            withSession(sessionID, cwd: "", now: now) { session in
+                append(TimelineItem(id: String(id), kind: .message, text: text, date: now, delivery: .queued), to: &session)
+            }
+            return true
+        }
+    }
+
+    /// The hook collects a session's queued messages to hand to the agent.
+    func takeMessages(for sessionID: String, now: Date = Date()) -> [String] {
+        guard let queued = outbox.removeValue(forKey: sessionID), !queued.isEmpty else { return [] }
+        setDelivery(Set(queued.map { $0.id }), .delivered, in: sessionID, now: now)
+        return queued.map { $0.text }
+    }
+
+    /// Takes back a message that hasn't been collected yet.
+    func withdrawMessage(_ id: String, in sessionID: String) {
+        guard var queued = outbox[sessionID], queued.contains(where: { $0.id == id }) else { return }
+        queued.removeAll { $0.id == id }
+        outbox[sessionID] = queued.isEmpty ? nil : queued
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        sessions[index].timeline.removeAll { $0.id == id }
+    }
+
+    private func dropOutbox(_ sessionID: String, now: Date) {
+        guard let queued = outbox.removeValue(forKey: sessionID) else { return }
+        setDelivery(Set(queued.map { $0.id }), .notDelivered, in: sessionID, now: now)
+    }
+
+    private func setDelivery(_ ids: Set<String>, _ delivery: TimelineItem.Delivery, in sessionID: String, now: Date) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        for item in sessions[index].timeline.indices where ids.contains(sessions[index].timeline[item].id) {
+            sessions[index].timeline[item].delivery = delivery
+        }
     }
 
     // MARK: Pending actions
@@ -841,6 +990,7 @@ final class AgentsState: ObservableObject {
 
     func shutdown() {
         resolveAll(.terminal)
+        outbox.removeAll()
         waiters.values.flatMap { $0 }.forEach { $0(nil) }
         waiters.removeAll()
         isAvailable = false
@@ -904,12 +1054,17 @@ enum AgentsRouter {
                 try? await Task.sleep(for: .seconds(seconds))
                 state?.timeOutWaiter(id)
             }
+        case "/inbox":
+            guard let session = Limits.validID(object["session_id"] as? String) else {
+                return reply(.error(400, "send {\"session_id\": \"...\"}"))
+            }
+            reply(.ok(["messages": state.takeMessages(for: session)]))
         case "/cancel":
             guard let id = object["id"] as? String, id.count <= 64 else { return reply(.error(400, "send {\"id\": \"...\"}")) }
             state.cancel(id, handoff: object["reason"] as? String == "app" ? .app : .timeout)
             reply(.ok())
         default:
-            reply(.error(404, "unknown path; use /event, /request, /wait, /cancel or /health"))
+            reply(.error(404, "unknown path; use /event, /request, /wait, /inbox, /cancel or /health"))
         }
     }
 }
@@ -1123,13 +1278,11 @@ private struct LiveLabel: View {
     @ObservedObject var state: AgentsState
 
     var body: some View {
-        let (text, color): (String, Color) = !state.serverEnabled ? ("Off", Theme.faint)
-            : state.isListening ? ("Live", Theme.green) : ("Error", Theme.amber)
+        let (text, tone): (String, StatusBadgeTone) = !state.serverEnabled ? ("Off", .off)
+            : state.isListening ? ("Live", .live) : ("Error", .error)
         Button { state.setServerEnabled(!state.serverEnabled) } label: {
-            HStack(spacing: 5) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(text).font(Theme.ui(11, .medium)).foregroundStyle(Theme.dim)
-            }
+            // The shared badge (examples/shared/StatusBadge.swift), so Agents matches Webhook and Homelab.
+            StatusBadge(label: text, tone: tone)
         }
         .buttonStyle(.plain)
         .help(text == "Error" ? state.serverStatus : state.serverEnabled ? "Turn Agents off" : "Turn Agents on")
@@ -1287,6 +1440,7 @@ private struct RequestDetail: View {
     let roomy: Bool
     let expand: (String?) -> Void
     @State private var text = ""
+    @FocusState private var fieldFocused: Bool
     @State private var selections: [String: Set<String>] = [:]
     @State private var now = Date()
 
@@ -1324,7 +1478,16 @@ private struct RequestDetail: View {
             } else {
                 // The notch is short: scroll the request, keep the hints in view.
                 // Pad by the 2 pt highlight ring, which the scroll view would clip.
-                ScrollView { content(action).padding(2) }.scrollIndicators(.never).padding(-2)
+                // Follow the arrow keys so a highlighted choice below the fold scrolls into view.
+                ScrollViewReader { proxy in
+                    ScrollView { content(action).padding(2) }
+                        .scrollIndicators(.never)
+                        .onChange(of: state.optionCursor) { _, cursor in
+                            guard let cursor else { return }
+                            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.optionID(cursor)) }
+                        }
+                }
+                .padding(-2)
             }
             footer(action)
         }
@@ -1418,7 +1581,12 @@ private struct RequestDetail: View {
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 let lit = state.optionCursor == index
                 Button {
-                    if let decision = option.decision { state.decide(action.id, decision) } else { expand(action.sessionID) }
+                    if let decision = option.decision {
+                        state.decide(action.id, decision)
+                    } else {
+                        if case .reply = action.kind { state.replyFocused = true }
+                        expand(action.sessionID)
+                    }
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(index + 1)").font(Theme.ui(11, .semibold)).foregroundStyle(Theme.faint).frame(width: 12)
@@ -1439,6 +1607,7 @@ private struct RequestDetail: View {
                 }
                 .buttonStyle(.plain)
                 .modifier(NumberKey(index: index, enabled: roomy))
+                .id(Self.optionID(index))
             }
         }
     }
@@ -1455,6 +1624,21 @@ private struct RequestDetail: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill))
                     .onSubmit { send(action) }
+                    .focused($fieldFocused)
+                    // Keep the field and the arrow-key cursor in step both ways:
+                    // arrows move the keyboard in and out, a click moves it in.
+                    .onChange(of: state.replyFocused) { _, focused in
+                        if fieldFocused != focused { fieldFocused = focused }
+                    }
+                    .onChange(of: fieldFocused) { _, focused in
+                        if focused { state.optionCursor = nil }
+                        if state.replyFocused != focused { state.replyFocused = focused }
+                    }
+                    .onAppear {
+                        // Opened with "Type a reply…": focus once the panel has the keyboard.
+                        guard state.replyFocused else { return }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { fieldFocused = state.replyFocused }
+                    }
                 Button { send(action) } label: {
                     HStack(spacing: 6) { Text(sendLabel(action)); Text("⌘↩").font(Theme.ui(10, .semibold)).opacity(0.7) }
                 }
@@ -1469,6 +1653,8 @@ private struct RequestDetail: View {
     }
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private static func optionID(_ index: Int) -> String { "option-\(index)" }
 
     private func promptText(_ action: PendingAction) -> String {
         if case .reply = action.kind { return "Reply…" }
@@ -1789,11 +1975,14 @@ private struct AgentsExpanded: View {
         .background {
             // ↑ and ↓ move through the list; the panel holds the keyboard while open.
             Group {
-                Button("Previous") { move(-1) }.keyboardShortcut(.upArrow, modifiers: [])
-                Button("Next") { move(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                // While you type a message, the arrows and Tab stay in the field.
+                if !(state.mode == .sessions && state.composerFocused) {
+                    Button("Previous") { move(-1) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("Next") { move(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                    Button("Switch view") { state.toggleMode() }.keyboardShortcut(.tab, modifiers: [])
+                }
                 Button("Sessions") { state.setMode(.sessions) }.keyboardShortcut("1", modifiers: .command)
                 Button("Needs input") { state.setMode(.needsInput) }.keyboardShortcut("2", modifiers: .command)
-                Button("Switch view") { state.toggleMode() }.keyboardShortcut(.tab, modifiers: [])
                 // ← → pick Deny or Allow; ↩ answers with it. Only for permissions,
                 // so the arrows still move the cursor in a reply field.
                 if state.mode == .needsInput, let action = state.selectedRequest, case .permission = action.kind {
@@ -1821,7 +2010,7 @@ private struct AgentsExpanded: View {
             state.moveSelection(offset)
             return
         }
-        state.moveRequest(offset)
+        state.moveThroughRequest(offset)
     }
 
     @ViewBuilder
@@ -1925,6 +2114,7 @@ private struct AgentsExpanded: View {
                 }
                 Rectangle().fill(Theme.hairline).frame(height: 1)
                 transcript(session)
+                MessageComposer(state: state, session: session)
             }
         } else {
             Text("Sessions from your agents show up here.")
@@ -1939,7 +2129,7 @@ private struct AgentsExpanded: View {
                     if session.timeline.isEmpty {
                         Text("Messages appear as the agent works.").font(Theme.ui(12)).foregroundStyle(Theme.faint)
                     }
-                    ForEach(session.timeline) { item in line(item).id(item.id) }
+                    ForEach(session.timeline) { item in line(item, in: session).id(item.id) }
                     if let error = session.lastError {
                         Label(error, systemImage: "exclamationmark.triangle.fill").font(Theme.ui(12)).foregroundStyle(Theme.red)
                     }
@@ -1963,8 +2153,40 @@ private struct AgentsExpanded: View {
     }
 
     @ViewBuilder
-    private func line(_ item: TimelineItem) -> some View {
+    private func line(_ item: TimelineItem, in session: AgentSession) -> some View {
         switch item.kind {
+        case .message:
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack {
+                    Spacer(minLength: 80)
+                    Text(item.text)
+                        .font(Theme.ui(12))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(12)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(item.delivery == .notDelivered ? Color.white.opacity(0.08) : Theme.blue.opacity(0.32)))
+                }
+                HStack(spacing: 6) {
+                    switch item.delivery ?? .delivered {
+                    case .queued:
+                        Text("Queued · \(session.agent) reads it after its current step")
+                        Button("Cancel") { state.withdrawMessage(item.id, in: session.id) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.blue)
+                            .help("Take this message back before \(session.agent) reads it")
+                    case .delivered:
+                        Label("Sent from the notch", systemImage: "checkmark").labelStyle(.titleAndIcon)
+                    case .notDelivered:
+                        Label("Not delivered: the session ended", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.red)
+                    }
+                }
+                .font(Theme.ui(10.5))
+                .foregroundStyle(Theme.faint)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 2)
         case .user:
             HStack {
                 Spacer(minLength: 80)
@@ -2006,6 +2228,86 @@ private struct AgentsExpanded: View {
                 Spacer(minLength: 0)
             }
         }
+    }
+}
+
+/// The drop-down's message field for the open session: steer an agent while
+/// it works, or answer the question its turn ended on.
+private struct MessageComposer: View {
+    @ObservedObject var state: AgentsState
+    let session: AgentSession
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let route = state.messageRoute(for: session.id)
+        let available = route != .unavailable
+        VStack(alignment: .leading, spacing: 4) {
+            if !available {
+                // Nothing running to read it: say so instead of a dead field.
+                Text(prompt(route))
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(Theme.faint)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill.opacity(0.5)))
+            } else {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("", text: $text, prompt: Text(prompt(route)).foregroundColor(Theme.faint), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(Theme.ui(12.5))
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill))
+                    .focused($focused)
+                    .onSubmit { send() }
+                    .onChange(of: focused) { _, focused in state.composerFocused = focused }
+                    .onDisappear { state.composerFocused = false }
+                Button { send() } label: {
+                    HStack(spacing: 6) {
+                        Text(route == .reply ? "Send reply" : "Send")
+                        Text("⌘↩").font(Theme.ui(10, .semibold)).opacity(0.7)
+                    }
+                }
+                .buttonStyle(PillButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(trimmed.isEmpty)
+                .opacity(trimmed.isEmpty ? 0.4 : 1)
+            }
+            }
+            Text(note(route)).font(Theme.ui(10.5)).foregroundStyle(Theme.faint).lineLimit(1)
+        }
+        .padding(.top, 2)
+        .onChange(of: session.id) { _, _ in text = "" }
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func prompt(_ route: AgentsState.MessageRoute) -> String {
+        switch route {
+        case .reply: return "Reply to \(session.agent)…"
+        case .queue: return "Message \(session.agent)…"
+        case .unavailable: return session.phase == .ended ? "This session has ended" : "\(session.agent) is idle"
+        }
+    }
+
+    private func note(_ route: AgentsState.MessageRoute) -> String {
+        switch route {
+        case .reply:
+            return "Answers the question \(session.agent) ended on, and the turn goes on."
+        case .queue:
+            let queued = state.queuedCount(for: session.id)
+            return "\(session.agent) reads it after its current step, or before it stops."
+                + (queued > 0 ? "  ·  \(queued) queued" : "")
+        case .unavailable:
+            return session.phase == .ended ? "Messages reach a session only while it runs."
+                : "Messages reach \(session.agent) while it runs. To start a new turn, type in \(session.agent)."
+        }
+    }
+
+    private func send() {
+        guard !trimmed.isEmpty, state.sendMessage(trimmed, to: session.id) else { return }
+        text = ""
     }
 }
 
@@ -2223,18 +2525,20 @@ enum HookSetup {
     static let command = "\"$HOME/.local/bin/notch-agents-hook\""
 
     /// The hooks block for ~/.claude/settings.json. Reporting hooks run in the
-    /// background; the three that wait for you block, up to the wait setting.
+    /// background; the three that wait for you block, up to the wait setting;
+    /// the inbox hooks only collect messages sent from the notch, at once.
     static var json: String {
-        func entry(_ args: String = "", async: Bool, matcher: String? = nil) -> [String: Any] {
+        func entry(_ args: String = "", async: Bool, matcher: String? = nil, timeout: Int = 600) -> [String: Any] {
             var hook: [String: Any] = ["type": "command", "command": command + args]
-            if async { hook["async"] = true } else { hook["timeout"] = 600 }
+            if async { hook["async"] = true } else { hook["timeout"] = timeout }
             var item: [String: Any] = ["hooks": [hook]]
             if let matcher { item["matcher"] = matcher }
             return item
         }
         let report = [entry(async: true)]
+        let inbox = entry(" --inbox", async: false, timeout: 10)
         let hooks: [String: Any] = [
-            "SessionStart": report, "UserPromptSubmit": report, "PostToolUse": report,
+            "SessionStart": report, "UserPromptSubmit": report + [inbox], "PostToolUse": report + [inbox],
             "Stop": report + [entry(" --wait", async: false)],
             "StopFailure": report, "Notification": report, "SessionEnd": report,
             "PreToolUse": [entry(async: true), entry(" --wait", async: false, matcher: "AskUserQuestion")],
@@ -2298,7 +2602,7 @@ final class AgentsPlugin {
             return
         }
         let port = AgentsDefaults.port
-        _ = AgentsDefaults.token
+        AgentsDefaults.publishConnection()
         let state = self.state
         let server = LocalHTTPServer(
             label: "dev.kunalvirwal.notch-agents.server",
@@ -2395,6 +2699,11 @@ final class AgentsPlugin {
         case testPrefix + "server-on": state.setServerEnabled(true)
         default:
             // Used by the smoke test to press the buttons a person would.
+            if name.hasPrefix(testPrefix + "message:") {
+                let parts = name.dropFirst((testPrefix + "message:").count).split(separator: ":", maxSplits: 1).map(String.init)
+                if parts.count == 2 { state.sendMessage(parts[1], to: parts[0]) }
+                return
+            }
             guard name.hasPrefix(testPrefix + "decide:") else { return }
             let parts = name.dropFirst((testPrefix + "decide:").count).split(separator: ":", maxSplits: 1).map(String.init)
             guard parts.count == 2, let action = state.pending.first(where: { $0.id == parts[0] }) else { return }
