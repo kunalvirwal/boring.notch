@@ -242,26 +242,48 @@ final class ExtensionManager: ObservableObject {
         if changed { publishSnapshot(force: true) }
     }
 
-    private func approvePublisher(_ publisher: ExtensionPublisher, manifest: ExtensionManifest) -> Bool {
+    private func approvePublisher(_ publisher: ExtensionPublisher, manifest: ExtensionManifest) async -> Bool {
         guard !ExtensionTrustStore.isApproved(publisher, for: manifest.id) else { return true }
         let alert = NSAlert()
         alert.messageText = "Install \(manifest.name)?"
         alert.informativeText = "\(publisher.reviewIdentity) Extensions run inside Boring Notch and share its access. Only install extensions from developers you trust."
         alert.addButton(withTitle: "Install")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return await present(alert) == .alertFirstButtonReturn
+    }
+
+    /// Shows a prompt the user can always find. Boring Notch runs without a Dock icon, so an
+    /// app-modal alert opened while another app is in front sits behind its windows and blocks
+    /// the whole app until someone answers it. Attach it to the Settings window instead (where
+    /// installs start) and bring that forward; with Settings closed, force the alert to the front.
+    private func present(_ alert: NSAlert) async -> NSApplication.ModalResponse {
+        let settings = SettingsWindowController.shared
+        if let window = settings.window, window.isVisible {
+            settings.showWindow()
+            return await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.level = .floating
+        alert.window.orderFrontRegardless()
+        return alert.runModal()
     }
 
     func enable(_ manifest: ExtensionManifest) {
         guard !isInstalling else { return }
-        do {
-            let publisher = try ExtensionPackage.verifySignature(at: packageURL(manifest.id))
-            guard approvePublisher(publisher, manifest: manifest) else { return }
-            ExtensionTrustStore.approve(publisher, for: manifest.id)
-            try load(manifest)
-            disabledIDs.remove(manifest.id)
-            message = "Extension enabled."
-        } catch { report(error) }
+        isInstalling = true
+        Task {
+            defer { isInstalling = false }
+            do {
+                let publisher = try ExtensionPackage.verifySignature(at: packageURL(manifest.id))
+                guard await approvePublisher(publisher, manifest: manifest) else { return }
+                ExtensionTrustStore.approve(publisher, for: manifest.id)
+                try load(manifest)
+                disabledIDs.remove(manifest.id)
+                message = "Extension enabled."
+            } catch { report(error) }
+        }
     }
 
     func choosePackage() {
@@ -299,16 +321,16 @@ final class ExtensionManager: ObservableObject {
                     try ExtensionInstallation.stage(source: source, directory: destinationDirectory, expected: expected)
                 }.value
                 defer { staged.cleanup() }
-                try installStaged(staged)
+                try await installStaged(staged)
             } catch { report(error) }
         }
     }
 
-    private func installStaged(_ staged: ExtensionInstallation.StagedPackage) throws {
+    private func installStaged(_ staged: ExtensionInstallation.StagedPackage) async throws {
         let manifest = staged.manifest
         let publisher = staged.publisher
         let destination = packageURL(manifest.id)
-        guard approvePublisher(publisher, manifest: manifest) else { return }
+        guard await approvePublisher(publisher, manifest: manifest) else { return }
         let wasLoaded = runtimes[manifest.id] != nil || retiredRuntimes.contains { $0.manifest.id == manifest.id }
         if FileManager.default.fileExists(atPath: destination.path) {
             _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged.url)
