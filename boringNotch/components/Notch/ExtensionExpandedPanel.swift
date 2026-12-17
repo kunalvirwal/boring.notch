@@ -12,13 +12,16 @@
 
 import AppKit
 import Combine
+import Defaults
 import SwiftUI
 
 @MainActor
 final class ExtensionExpandedPanel {
     static let shared = ExtensionExpandedPanel()
 
-    static let preferredSize = CGSize(width: 820, height: 560)
+    /// Half the screen wide; as tall as fits below the open notch, up to 60%.
+    static let widthFraction: CGFloat = 0.5
+    static let heightFraction: CGFloat = 0.6
     private static let margin: CGFloat = 24 // room for the shadow
 
     private final class Model: ObservableObject {
@@ -58,11 +61,13 @@ final class ExtensionExpandedPanel {
         current = tab.id
 
         let visible = screen.frame
-        let size = CGSize(width: min(Self.preferredSize.width, visible.width - 80),
-                          height: min(Self.preferredSize.height, visible.height * 0.72))
-        let notchHeight = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
-        // Start just under the notch, but sit toward the middle on tall screens.
-        let top = visible.maxY - max(notchHeight + 14, (visible.height - size.height) * 0.32)
+        // Centred on the screen, but never under the open notch (and its
+        // detached tab strip in compact mode): the height gives way instead.
+        let notchBottom = openNotchSize.height + (Defaults[.compactMode] ? NotchTabStripMetrics.floatingReservation : 0) + 12
+        let centredRoom = visible.height - 2 * notchBottom
+        let size = CGSize(width: max(560, (visible.width * Self.widthFraction).rounded()),
+                          height: max(360, min(visible.height * Self.heightFraction, centredRoom)))
+        let top = min(visible.midY + size.height / 2, visible.maxY - notchBottom)
         let frame = NSRect(x: visible.midX - size.width / 2 - Self.margin,
                            y: top - size.height - Self.margin,
                            width: size.width + 2 * Self.margin, height: size.height + 2 * Self.margin)
@@ -131,15 +136,23 @@ final class ExtensionExpandedPanel {
                     .padding(.bottom, 14)
             }
             .background(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(Color.black)
-                    .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(.white.opacity(0.08)))
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                // Frosted glass, like Spotlight, darkened for contrast.
+                ZStack {
+                    PanelMaterial()
+                    LinearGradient(colors: [Color.black.opacity(0.45), Color.black.opacity(0.62)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.05)],
+                                                 startPoint: .top, endPoint: .bottom), lineWidth: 1))
+                .shadow(color: .black.opacity(0.5), radius: 22, y: 12)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .padding(margin)
-            .scaleEffect(x: model.shown ? 1 : 0.6, y: model.shown ? 1 : 0.2, anchor: .top)
-            .offset(y: model.shown ? 0 : -margin * 2)
+            // Drops down from the notch.
+            .scaleEffect(x: model.shown ? 1 : 0.7, y: model.shown ? 1 : 0.3, anchor: .top)
+            .offset(y: model.shown ? 0 : -120)
             .opacity(model.shown ? 1 : 0)
             .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.8), value: model.shown)
             .environment(\.colorScheme, .dark)
@@ -177,6 +190,18 @@ final class ExtensionExpandedPanel {
             .padding(.bottom, 8)
         }
     }
+}
+
+private struct PanelMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 /// Takes the keyboard for text fields and Esc without activating Boring Notch,

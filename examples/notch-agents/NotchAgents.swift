@@ -82,9 +82,6 @@ enum AgentsDefaults {
     }
 }
 
-enum Brand {
-    static let claude = Color(red: 0.851, green: 0.467, blue: 0.341) // #D97757
-}
 
 // MARK: - Model
 
@@ -93,9 +90,9 @@ enum SessionPhase: String {
 
     var label: String {
         switch self {
-        case .working: return "Working"
-        case .waiting: return "Needs you"
-        case .finished: return "Your turn"
+        case .working: return "Running"
+        case .waiting: return "Needs input"
+        case .finished: return "Idle"
         case .idle: return "Idle"
         case .ended: return "Ended"
         }
@@ -103,10 +100,10 @@ enum SessionPhase: String {
 
     var color: Color {
         switch self {
-        case .working: return .blue
-        case .waiting: return .orange
-        case .finished: return .green
-        case .idle, .ended: return .gray
+        case .working: return Theme.blue
+        case .waiting: return Theme.amber
+        case .finished, .idle: return Theme.dim
+        case .ended: return Theme.faint
         }
     }
 }
@@ -147,6 +144,17 @@ struct PendingAction: Identifiable, Equatable {
     let deadline: Date
     /// What the request came from, such as the end-of-turn question's tool call.
     var sourceID: String? = nil
+    var agent = "agent"
+    var host = ""
+
+    /// One line naming what is asked.
+    var title: String {
+        switch kind {
+        case .permission(let tool, _, _): return "Allow \(tool)?"
+        case .question(let questions): return questions.first?.text ?? "Question"
+        case .reply(let question, _): return question
+        }
+    }
 
     var isQuestion: Bool { if case .question = kind { return true } else { return false } }
 }
@@ -172,6 +180,8 @@ enum Decision: Equatable {
 struct AgentSession: Identifiable, Equatable {
     let id: String
     var cwd: String
+    var agent = "agent"
+    var host = ""
     var title: String?
     var phase: SessionPhase = .idle
     var updatedAt: Date
@@ -180,22 +190,22 @@ struct AgentSession: Identifiable, Equatable {
 
     var project: String {
         let name = (cwd as NSString).lastPathComponent
-        return name.isEmpty ? "Claude" : name
+        return name.isEmpty ? "—" : name
     }
 
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
         if let prompt = timeline.last(where: { $0.kind == .user })?.text, !prompt.isEmpty {
-            return String(prompt.prefix(80))
+            return String(prompt.split(whereSeparator: \.isNewline).first ?? "").prefix(80).description
         }
-        return project
+        return String(id.prefix(8))
     }
 
     var lastLine: String {
         guard let item = timeline.last else { return "No messages yet" }
         let line = item.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? item.text
         switch item.kind {
-        case .user: return "You: " + line
+        case .user: return "› " + line
         case .tool, .decision: return line
         case .assistant: return line
         }
@@ -212,6 +222,22 @@ struct AgentNotice: Identifiable, Equatable {
     let detail: String
     let relevance: String
     let expiresAt: Date?
+}
+
+struct RequestOption: Equatable {
+    let label: String
+    let detail: String
+    let decision: Decision?
+}
+
+/// A request that has been answered: delivered from the notch, or closed
+/// because it was answered in the agent, timed out or was handed back.
+struct ResolvedRequest: Identifiable, Equatable {
+    var id: String { action.id }
+    let action: PendingAction
+    let delivered: Bool
+    let note: String
+    let at: Date
 }
 
 // MARK: - Requests from the hook
@@ -243,6 +269,13 @@ enum Limits {
         text.count <= count ? text : String(text.prefix(count)) + "…"
     }
 
+    /// A short agent or host name for display.
+    static func name(_ value: Any?) -> String? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+              text.count <= 40, text.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return text
+    }
+
     static func validID(_ value: String?) -> String? {
         guard let value, value.utf8.count <= 128,
               value.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"#, options: .regularExpression) != nil else { return nil }
@@ -261,6 +294,8 @@ struct EventPayload {
     let message: String?
     let notificationType: String?
     let messages: [TimelineItem]
+    let agent: String?
+    let host: String?
 
     init(json object: [String: Any]) throws {
         guard let event = object["event"] as? String, event.count <= 64 else { throw RequestError.invalid("missing event") }
@@ -274,6 +309,8 @@ struct EventPayload {
         lastAssistant = (object["last_assistant_message"] as? String).map { Limits.clip($0) }
         message = (object["message"] as? String).map { Limits.clip($0, 400) }
         notificationType = (object["notification_type"] as? String).map { Limits.clip($0, 64) }
+        agent = Limits.name(object["agent"])
+        host = Limits.name(object["host"])
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         messages = ((object["messages"] as? [[String: Any]]) ?? []).prefix(60).compactMap { item in
@@ -320,7 +357,8 @@ enum ActionParser {
         let id = "r-" + UUID().uuidString.lowercased().prefix(12)
         return PendingAction(id: String(id), sessionID: session, kind: kind, createdAt: now,
                              deadline: now.addingTimeInterval(TimeInterval(waitSeconds)),
-                             sourceID: (object["source_id"] as? String).map { Limits.clip($0, 128) })
+                             sourceID: (object["source_id"] as? String).map { Limits.clip($0, 128) },
+                             agent: Limits.name(object["agent"]) ?? "agent", host: Limits.name(object["host"]) ?? "")
     }
 }
 
@@ -332,33 +370,18 @@ final class AgentsState: ObservableObject {
     @Published private(set) var pending: [PendingAction] = []
     @Published private(set) var notices: [AgentNotice] = []
     @Published var selectedSessionID: String?
-    /// Where the arrow keys are in the notch tab: "a:allow", "a:deny",
-    /// "a:optN" or "a:open" on the waiting request, or "s:<session id>".
-    @Published var highlightKey: String?
 
-    var highlightedSessionID: String? {
-        guard let key = highlightKey, key.hasPrefix("s:") else { return nil }
-        return String(key.dropFirst(2))
-    }
+    enum Mode: String { case sessions, needsInput }
+    @Published var mode: Mode = .sessions
+    @Published var selectedRequestID: String?
+    /// The session row the arrow keys are on in the tab's Sessions view.
+    @Published var sessionCursor: String?
+    /// The option the arrow keys are on in the selected request. Nothing is
+    /// highlighted until you press an arrow, so a stray Return can't approve.
+    @Published var optionCursor: Int?
+    /// Requests already answered, newest first, for the Needs input list.
+    @Published private(set) var resolved: [ResolvedRequest] = []
 
-    /// The waiting request's choices, as the tab shows them, then the sessions.
-    var navigationKeys: [String] {
-        var keys: [String] = []
-        if let action = pending.first {
-            switch action.kind {
-            case .permission: keys = ["a:allow", "a:deny"]
-            case .question(let questions):
-                if questions.count == 1, !questions[0].multiSelect {
-                    keys = questions[0].options.indices.map { "a:opt\($0)" }
-                } else {
-                    keys = ["a:open"]
-                }
-            case .reply(_, let choices):
-                keys = choices.indices.map { "a:opt\($0)" } + ["a:open"]
-            }
-        }
-        return keys + sessions.map { "s:" + $0.id }
-    }
     @Published var serverStatus = "Starting…"
     @Published var isListening = false
     @Published private(set) var serverEnabled = AgentsDefaults.enabled
@@ -411,39 +434,66 @@ final class AgentsState: ObservableObject {
         return sessions[min(max(index + offset, 0), sessions.count - 1)].id
     }
 
-    func moveHighlight(_ offset: Int) {
-        let keys = navigationKeys
-        guard !keys.isEmpty else { highlightKey = nil; return }
-        guard let current = highlightKey, let index = keys.firstIndex(of: current) else {
-            highlightKey = offset > 0 ? keys.first : keys.last
-            return
-        }
-        highlightKey = keys[min(max(index + offset, 0), keys.count - 1)]
+    var selectedRequest: PendingAction? {
+        pending.first { $0.id == selectedRequestID } ?? pending.first
     }
 
-    /// Return on the highlight. Answers the request, or names the session to open.
-    func activateHighlight() -> String? {
-        guard let key = highlightKey else { return pending.first?.sessionID ?? sessions.first?.id }
-        if key.hasPrefix("s:") { return String(key.dropFirst(2)) }
-        guard let action = pending.first else { return nil }
-        switch key {
-        case "a:allow": decide(action.id, .allow)
-        case "a:deny": decide(action.id, .deny("Denied from the notch"))
-        case "a:open": return action.sessionID
-        default:
-            guard key.hasPrefix("a:opt"), let index = Int(key.dropFirst(5)) else { return nil }
-            switch action.kind {
-            case .question(let questions):
-                if let question = questions.first, question.options.indices.contains(index) {
-                    decide(action.id, .answer([question.text: question.options[index].label]))
-                }
-            case .reply(_, let choices):
-                if choices.indices.contains(index) { decide(action.id, .reply(choices[index])) }
-            case .permission:
-                break
+    var selectedResolved: ResolvedRequest? {
+        guard let id = selectedRequestID else { return nil }
+        return resolved.first { $0.id == id }
+    }
+
+    /// The choices a request offers, in order. A nil decision opens the
+    /// drop-down to type or to answer several questions at once.
+    func options(for action: PendingAction) -> [RequestOption] {
+        switch action.kind {
+        case .permission:
+            return [RequestOption(label: "Allow", detail: "", decision: .allow),
+                    RequestOption(label: "Deny", detail: "", decision: .deny("Denied from the notch"))]
+        case .question(let questions):
+            guard questions.count == 1, let question = questions.first, !question.multiSelect else {
+                return [RequestOption(label: "Answer in the expanded view", detail: "", decision: nil)]
             }
+            return question.options.map {
+                RequestOption(label: $0.label, detail: $0.detail, decision: .answer([question.text: $0.label]))
+            }
+        case .reply(_, let choices):
+            return choices.map { RequestOption(label: $0, detail: "", decision: .reply($0)) }
+                + [RequestOption(label: "Type a reply…", detail: "", decision: nil)]
         }
-        return nil
+    }
+
+    /// ↑ and ↓ in the tab: through the options of a request, or the sessions.
+    func moveHighlight(_ offset: Int) {
+        if mode == .needsInput, let action = selectedRequest {
+            let count = options(for: action).count
+            guard count > 0 else { return }
+            optionCursor = optionCursor.map { min(max($0 + offset, 0), count - 1) } ?? (offset > 0 ? 0 : count - 1)
+            return
+        }
+        sessionCursor = step(from: sessionCursor, by: offset)
+    }
+
+    /// Return in the tab. Answers with the highlighted option, or names the
+    /// session to open in the drop-down.
+    func activateHighlight() -> String? {
+        if mode == .needsInput {
+            guard let action = selectedRequest else { return nil }
+            guard let index = optionCursor else { return nil }
+            let choices = options(for: action)
+            guard choices.indices.contains(index) else { return nil }
+            if let decision = choices[index].decision {
+                decide(action.id, decision)
+                return nil
+            }
+            return action.sessionID
+        }
+        return sessionCursor ?? sessions.first?.id
+    }
+
+    func setMode(_ mode: Mode) {
+        self.mode = mode
+        optionCursor = nil
     }
 
     func moveSelection(_ offset: Int) { selectedSessionID = step(from: selectedSession?.id, by: offset) }
@@ -475,6 +525,8 @@ final class AgentsState: ObservableObject {
         lastEventAt = now
         withSession(payload.sessionID, cwd: payload.cwd, now: now) { session in
             if let title = payload.title, !title.isEmpty { session.title = title }
+            if let agent = payload.agent { session.agent = agent }
+            if let host = payload.host { session.host = host }
             merge(payload.messages, into: &session)
             switch payload.event {
             case "SessionStart":
@@ -495,7 +547,7 @@ final class AgentsState: ObservableObject {
                 }
             case "StopFailure":
                 session.phase = .finished
-                session.lastError = payload.message ?? "Claude stopped with an error"
+                session.lastError = payload.message ?? "Stopped with an error"
             case "Notification":
                 if payload.notificationType == "permission_prompt", pending(for: payload.sessionID) == nil {
                     session.phase = .waiting
@@ -525,11 +577,11 @@ final class AgentsState: ObservableObject {
         }
         if payload.event == "Stop", notifyOnFinish, let session = session(id: payload.sessionID) {
             post(AgentNotice(id: "done-\(session.id)", sessionID: session.id, kind: .finished, label: "Done",
-                             detail: session.project, relevance: "active",
+                             detail: "\(session.agent) · \(session.project)", relevance: "active",
                              expiresAt: now.addingTimeInterval(Limits.finishedNoticeSeconds)))
         } else if payload.event == "StopFailure", let session = session(id: payload.sessionID) {
             post(AgentNotice(id: "done-\(session.id)", sessionID: session.id, kind: .failed, label: "Failed",
-                             detail: session.project, relevance: "active",
+                             detail: "\(session.agent) · \(session.project)", relevance: "active",
                              expiresAt: now.addingTimeInterval(Limits.finishedNoticeSeconds)))
         } else if payload.event == "UserPromptSubmit" {
             dropNotice("done-\(payload.sessionID)")
@@ -586,8 +638,17 @@ final class AgentsState: ObservableObject {
             if seenSources.count > 500 { seenSources.removeFirst(100) }
         }
         pending.append(action)
-        if highlightKey?.hasPrefix("a:") == true || pending.count == 1 { highlightKey = nil }
-        withSession(action.sessionID, cwd: "", now: action.createdAt) { $0.phase = .waiting }
+        // A new request takes the Needs input view, with nothing highlighted.
+        if selectedRequest?.id == action.id || pending.count == 1 {
+            selectedRequestID = action.id
+            optionCursor = nil
+        }
+        mode = .needsInput
+        withSession(action.sessionID, cwd: "", now: action.createdAt) { session in
+            session.phase = .waiting
+            if session.agent == "agent" { session.agent = action.agent }
+            if session.host.isEmpty { session.host = action.host }
+        }
         refreshNotices(now: action.createdAt)
     }
 
@@ -597,10 +658,14 @@ final class AgentsState: ObservableObject {
     func decide(_ id: String, _ decision: Decision, handoff: Handoff = .button) {
         guard let action = pending.first(where: { $0.id == id }) else { return }
         pending.removeAll { $0.id == id }
-        if highlightKey?.hasPrefix("a:") == true { highlightKey = nil }
+        if selectedRequestID == id || selectedRequestID == nil {
+            selectedRequestID = pending.first?.id ?? id
+            optionCursor = nil
+        }
         // Keep what you decided in the conversation.
         let now = Date()
-        let record: String
+        let agentName = session(id: action.sessionID)?.agent ?? action.agent
+        var record: String
         switch (decision, action.kind) {
         case (.allow, .permission(let tool, let summary, _)):
             record = "You allowed \(tool)" + (summary.isEmpty ? "" : ": \(summary)")
@@ -612,24 +677,41 @@ final class AgentsState: ObservableObject {
             record = "You replied: " + text
         case (.terminal, .reply):
             switch handoff {
-            case .app: record = "You replied in Claude"
-            case .timeout: record = "No reply from the notch; Claude stopped as usual"
-            case .button: record = "Left to reply in Claude"
+            case .app: record = "Closed: you replied in Claude"
+            case .timeout: record = "Closed: no reply in time"
+            case .button: record = "Closed: left to reply in Claude"
             }
         case (.terminal, _):
             switch handoff {
-            case .app: record = "Answered in Claude"
-            case .timeout: record = "Not answered in time, so Claude asked in the terminal"
-            case .button: record = "Handed back to the terminal"
+            case .app: record = "Closed: answered in Claude"
+            case .timeout: record = "Closed: not answered in time, asked in Claude"
+            case .button: record = "Closed: handed back to Claude"
             }
         default:
             record = "Answered"
         }
+        record = record.replacingOccurrences(of: "Claude", with: agentName)
         withSession(action.sessionID, cwd: "", now: now) { session in
             append(TimelineItem(id: "d-\(action.id)", kind: .decision, text: record, date: now), to: &session)
         }
+        let delivered: Bool
+        switch decision {
+        case .terminal: delivered = false
+        default: delivered = true
+        }
+        resolved.insert(ResolvedRequest(action: action, delivered: delivered, note: record, at: now), at: 0)
+        if resolved.count > 30 { resolved.removeLast(resolved.count - 30) }
         decisions[id] = decision
         if let callbacks = waiters.removeValue(forKey: id) { callbacks.forEach { $0(decision) } }
+        if pending.isEmpty, mode == .needsInput {
+            // Show the result briefly, then go back to Sessions so the arrow
+            // keys move through something visible.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.2))
+                guard let self, self.pending.isEmpty, self.mode == .needsInput else { return }
+                self.setMode(.sessions)
+            }
+        }
         if pending(for: action.sessionID) == nil {
             withSession(action.sessionID, cwd: "", now: Date()) { session in
                 if session.phase == .waiting { session.phase = decision == .terminal ? .waiting : .working }
@@ -689,15 +771,10 @@ final class AgentsState: ObservableObject {
             (notice.kind == .finished || notice.kind == .failed) && (notice.expiresAt.map { $0 > now } ?? true)
         }
         for action in pending {
-            let project = session(id: action.sessionID)?.project ?? "Claude"
-            let label: String
-            switch action.kind {
-            case .permission(let tool, _, _): label = "Allow \(tool)?"
-            case .question: label = "Question"
-            case .reply: label = "Asks you"
-            }
+            let session = session(id: action.sessionID)
+            let detail = [session?.agent ?? action.agent, session?.project].compactMap { $0 }.joined(separator: " · ")
             next.append(AgentNotice(id: "act-\(action.id)", sessionID: action.sessionID, kind: .needsYou,
-                                    label: label, detail: project, relevance: "timeSensitive", expiresAt: nil))
+                                    label: "Needs input", detail: detail, relevance: "timeSensitive", expiresAt: nil))
         }
         // Idle out sessions that stopped reporting, and forget long-ended ones.
         for index in sessions.indices where sessions[index].phase == .working
@@ -708,8 +785,8 @@ final class AgentsState: ObservableObject {
         let working = sessions.filter { $0.phase == .working }
         if showWorking, pending.isEmpty, let first = working.first {
             next.append(AgentNotice(id: "working", sessionID: first.id, kind: .working,
-                                    label: working.count > 1 ? "\(working.count) working" : "Working",
-                                    detail: working.count > 1 ? "Claude" : first.project,
+                                    label: working.count > 1 ? "\(working.count) running" : "Running",
+                                    detail: working.count > 1 ? "agents" : "\(first.agent) · \(first.project)",
                                     relevance: "passive", expiresAt: nil))
         }
         if next != notices {
@@ -798,44 +875,103 @@ enum AgentsRouter {
 
 // MARK: - Shared views
 
-/// Claude's app icon when installed, otherwise an orange tile with a spark.
-private struct ClaudeMark: View {
-    let size: CGFloat
-    private static let icon: NSImage? = {
-        for id in ["com.anthropic.claudefordesktop", "com.anthropic.claude"] {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                return NSWorkspace.shared.icon(forFile: url.path)
-            }
-        }
-        return nil
-    }()
+/// A native macOS look: San Francisco text, system colours used only for
+/// state, and monospaced type only for commands and paths.
+enum Theme {
+    static let amber = Color(nsColor: .systemOrange)
+    static let green = Color(nsColor: .systemGreen)
+    static let blue = Color(nsColor: .systemBlue)
+    static let red = Color(nsColor: .systemRed)
+    static let dim = Color.white.opacity(0.55)
+    static let faint = Color.white.opacity(0.32)
+    static let hairline = Color.white.opacity(0.08)
+    static let fill = Color.white.opacity(0.06)
+    static let fillStrong = Color.white.opacity(0.13)
 
-    var body: some View {
-        if let icon = Self.icon {
-            Image(nsImage: icon).resizable().interpolation(.high).frame(width: size, height: size)
-        } else {
-            Image(systemName: "sparkle")
-                .font(.system(size: size * 0.55, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous).fill(Brand.claude))
+    /// Each agent gets its own colour, so sessions are easy to tell apart.
+    static func agentColor(_ name: String) -> Color {
+        switch name.lowercased() {
+        case "claude": return Color(red: 0.85, green: 0.47, blue: 0.34)
+        case "codex", "openai": return Color(red: 0.30, green: 0.75, blue: 0.60)
+        case "gemini": return Color(red: 0.36, green: 0.55, blue: 0.98)
+        case "cursor": return Color(red: 0.62, green: 0.62, blue: 0.68)
+        default:
+            let palette: [Color] = [.purple, .pink, .teal, .indigo, .mint]
+            return palette[abs(name.hashValue) % palette.count]
         }
+    }
+
+    static let card = LinearGradient(colors: [Color.white.opacity(0.08), Color.white.opacity(0.035)],
+                                     startPoint: .top, endPoint: .bottom)
+
+    static func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight)
+    }
+
+    static func code(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
     }
 }
 
-private struct PhaseDot: View {
-    let phase: SessionPhase
-    @State private var pulse = false
+private struct Dot: View {
+    let color: Color
+    var pulsing = false
+    @State private var dim = false
 
     var body: some View {
         Circle()
-            .fill(phase.color)
-            .frame(width: 7, height: 7)
-            .shadow(color: phase.color.opacity(phase == .working || phase == .waiting ? 0.8 : 0), radius: 3)
-            .opacity(phase == .working && pulse ? 0.35 : 1)
-            .animation(phase == .working ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: pulse)
-            .onAppear { pulse = true }
-            .accessibilityLabel(phase.label)
+            .fill(color)
+            .frame(width: 6, height: 6)
+            .opacity(pulsing && dim ? 0.35 : 1)
+            .animation(pulsing ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: dim)
+            .onAppear { dim = true }
+    }
+}
+
+private struct StateLabel: View {
+    let phase: SessionPhase
+    var size: CGFloat = 12
+
+    var body: some View {
+        StatePill(text: phase.label, color: phase.color, pulsing: phase == .working)
+    }
+}
+
+/// A rounded tile with the agent's initial in its colour.
+private struct AgentAvatar: View {
+    let name: String
+    var size: CGFloat = 22
+
+    var body: some View {
+        let color = Theme.agentColor(name)
+        Text(String(name.prefix(1)).uppercased())
+            .font(.system(size: size * 0.5, weight: .bold, design: .rounded))
+            .foregroundStyle(Color.white)
+            .frame(width: size, height: size)
+            .background(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(LinearGradient(colors: [color, color.opacity(0.7)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5))
+            .help(name)
+    }
+}
+
+/// A tinted capsule for a state: Needs input, Running, Idle, Delivered, Closed.
+private struct StatePill: View {
+    let text: String
+    let color: Color
+    var pulsing = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Dot(color: color, pulsing: pulsing)
+            Text(text)
+        }
+        .font(Theme.ui(11, .semibold))
+        .foregroundStyle(color == Theme.dim || color == Theme.faint ? Theme.dim : color)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Capsule().fill((color == Theme.dim || color == Theme.faint ? Color.white : color).opacity(0.14)))
+        .lineLimit(1)
+        .fixedSize()
     }
 }
 
@@ -844,25 +980,30 @@ private struct KeyCap: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white.opacity(0.55))
+            .font(Theme.ui(10, .medium))
+            .foregroundStyle(Theme.dim)
             .padding(.horizontal, 4).padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(.white.opacity(0.18)))
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Color.white.opacity(0.18)))
     }
 }
 
+/// Like macOS push buttons, but always drawn active: the notch is never the
+/// key window, where the system style would turn the default button grey.
 private struct PillButtonStyle: ButtonStyle {
-    var tint: Color = .white
-    var prominent = false
+    var prominent = true
+    var large = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(prominent ? Color.black : tint.opacity(0.9))
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .background(Capsule().fill(prominent ? tint : tint.opacity(0.12)))
-            .opacity(configuration.isPressed ? 0.7 : 1)
-            .contentShape(Capsule())
+            .font(.system(size: large ? 13 : 12.5, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(Color.white.opacity(prominent ? 1 : 0.9))
+            .padding(.horizontal, 14).frame(height: large ? 30 : 26)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(prominent ? Theme.blue : Color.white.opacity(0.14)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.white.opacity(prominent ? 0.12 : 0.06), lineWidth: 0.5))
+            .brightness(configuration.isPressed ? -0.08 : 0)
+            .contentShape(Rectangle())
     }
 }
 
@@ -879,6 +1020,43 @@ private func markdown(_ text: String) -> AttributedString {
         ?? AttributedString(text)
 }
 
+/// Sessions | Needs input, as a native segmented control.
+private struct ModePicker: View {
+    @ObservedObject var state: AgentsState
+    var compact = false
+
+    var body: some View {
+        let waiting = state.pending.count
+        Picker("View", selection: Binding(get: { state.mode }, set: { state.setMode($0) })) {
+            Text("Sessions").tag(AgentsState.Mode.sessions)
+            Text(waiting > 0 ? "\(compact ? "Input" : "Needs Input") (\(waiting))" : (compact ? "Input" : "Needs Input"))
+                .tag(AgentsState.Mode.needsInput)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize()
+    }
+}
+
+/// "Live", "Off" or "Error" beside the title; clicking it turns Agents on or off.
+private struct LiveLabel: View {
+    @ObservedObject var state: AgentsState
+
+    var body: some View {
+        let (text, color): (String, Color) = !state.serverEnabled ? ("Off", Theme.faint)
+            : state.isListening ? ("Live", Theme.green) : ("Error", Theme.amber)
+        Button { state.setServerEnabled(!state.serverEnabled) } label: {
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(text).font(Theme.ui(11, .medium)).foregroundStyle(Theme.dim)
+            }
+        }
+        .buttonStyle(.plain)
+        .help(text == "Error" ? state.serverStatus : state.serverEnabled ? "Turn Agents off" : "Turn Agents on")
+    }
+}
+
 // MARK: - Closed-notch alerts
 
 private struct NoticeRegion: View {
@@ -891,50 +1069,34 @@ private struct NoticeRegion: View {
         let notice = state.notice(id: noticeID) ?? last
         Group {
             if let notice {
-                if region == 0 { leading(notice) } else { trailing(notice) }
+                if region == 0 {
+                    HStack(spacing: 7) {
+                        Dot(color: Self.color(notice), pulsing: notice.kind == .working)
+                        Text(notice.label).font(Theme.ui(12, .semibold)).foregroundStyle(Self.color(notice))
+                    }
+                    .frame(maxWidth: 150, alignment: .leading)
+                } else {
+                    Text(notice.detail)
+                        .font(Theme.ui(12))
+                        .foregroundStyle(Theme.dim)
+                        .frame(maxWidth: 170, alignment: .trailing)
+                }
             }
         }
+        .lineLimit(1)
         .onAppear { last = state.notice(id: noticeID) }
         .onReceive(state.$notices) { list in
             if let current = list.first(where: { $0.id == noticeID }) { last = current }
         }
     }
 
-    private func color(_ notice: AgentNotice) -> Color {
+    static func color(_ notice: AgentNotice) -> Color {
         switch notice.kind {
-        case .needsYou: return .orange
-        case .finished: return .green
-        case .failed: return .red
-        case .working: return .white.opacity(0.75)
+        case .needsYou: return Theme.amber
+        case .finished: return Theme.green
+        case .failed: return Theme.red
+        case .working: return Color.white.opacity(0.8)
         }
-    }
-
-    private func leading(_ notice: AgentNotice) -> some View {
-        HStack(spacing: 6) {
-            ClaudeMark(size: 18)
-            Text(notice.label)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(color(notice))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: 150, alignment: .leading)
-    }
-
-    private func trailing(_ notice: AgentNotice) -> some View {
-        HStack(spacing: 6) {
-            Text(notice.detail)
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.7))
-                .lineLimit(1)
-            switch notice.kind {
-            case .working: PhaseDot(phase: .working)
-            case .needsYou: PhaseDot(phase: .waiting)
-            case .finished: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-            }
-        }
-        .font(.system(size: 12))
-        .frame(maxWidth: 160, alignment: .trailing)
     }
 }
 
@@ -942,313 +1104,422 @@ private struct NoticeRegion: View {
 private final class NoticeRegionController: NSHostingController<NoticeRegion> {
     init(state: AgentsState, notice: AgentNotice, region: Int32) {
         super.init(rootView: NoticeRegion(state: state, noticeID: notice.id, region: region))
-        let font = NSFont.systemFont(ofSize: 12, weight: region == 0 ? .semibold : .regular)
+        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: region == 0 ? .semibold : .regular)
         let text = region == 0 ? notice.label : notice.detail
-        let width = (text as NSString).size(withAttributes: [.font: font]).width
-        preferredContentSize = NSSize(width: min(region == 0 ? 150 : 160, ceil(width + 24)), height: 24)
+        let width = (text as NSString).size(withAttributes: [.font: font]).width + (region == 0 ? 14 : 0)
+        preferredContentSize = NSSize(width: min(region == 0 ? 150 : 170, ceil(width + 4)), height: 24)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 }
 
-// MARK: - Action cards
+// MARK: - Requests
 
-/// Allow or deny a tool, or answer Claude's questions.
-private struct ActionCard: View {
+private struct RequestRow: View {
+    let agent: String
+    let title: String
+    let status: String
+    let statusColor: Color
+    let meta: String
+    let selected: Bool
+    var pulsing = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 10) {
+                AgentAvatar(name: agent, size: 26)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(Theme.ui(13, .medium)).foregroundStyle(Color.white).lineLimit(1)
+                    HStack(spacing: 6) {
+                        StatePill(text: status, color: statusColor, pulsing: pulsing)
+                        Text(meta).font(Theme.ui(11)).foregroundStyle(Theme.faint).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(selected ? AnyShapeStyle(Theme.card) : AnyShapeStyle(Color.clear)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(selected ? 0.1 : 0), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private func symbol(for action: PendingAction) -> String {
+    switch action.kind {
+    case .permission: return "hand.raised.fill"
+    case .question: return "questionmark.circle.fill"
+    case .reply: return "bubble.left.fill"
+    }
+}
+
+/// Waiting requests first, then answered ones, newest first.
+private struct RequestList: View {
     @ObservedObject var state: AgentsState
-    let action: PendingAction
+
+    var body: some View {
+        if state.pending.isEmpty && state.resolved.isEmpty {
+            Text("Nothing needs your input")
+                .font(Theme.ui(12)).foregroundStyle(Theme.faint)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.horizontal, 10).padding(.top, 6)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(state.pending) { action in
+                        RequestRow(agent: agentName(action), title: action.title, status: "Waiting", statusColor: Theme.amber,
+                                   meta: meta(action), selected: state.selectedRequest?.id == action.id
+                                       && state.selectedResolved == nil) {
+                            state.selectedRequestID = action.id
+                            state.optionCursor = nil
+                        }
+                    }
+                    ForEach(state.resolved) { item in
+                        RequestRow(agent: agentName(item.action),
+                                   title: item.action.title, status: item.delivered ? "Delivered" : "Closed",
+                                   statusColor: item.delivered ? Theme.green : Theme.faint,
+                                   meta: meta(item.action), selected: state.selectedResolved?.id == item.id) {
+                            state.selectedRequestID = item.id
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+        }
+    }
+
+    private func meta(_ action: PendingAction) -> String {
+        let session = state.session(id: action.sessionID)
+        return [session?.project, relativeTime(action.createdAt)].compactMap { $0 }
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func agentName(_ action: PendingAction) -> String {
+        state.session(id: action.sessionID)?.agent ?? action.agent
+    }
+}
+
+/// The selected request: what's asked, its options, and how to answer.
+private struct RequestDetail: View {
+    @ObservedObject var state: AgentsState
     let roomy: Bool
-    /// The arrow-key highlight from the notch tab, if it is on this card.
-    var highlight: String? = nil
+    let expand: (String?) -> Void
+    @State private var text = ""
     @State private var selections: [String: Set<String>] = [:]
-    @State private var others: [String: String] = [:]
     @State private var now = Date()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: roomy ? 10 : 6) {
-            switch action.kind {
-            case .permission(let tool, let summary, let detail):
-                permission(tool: tool, summary: summary, detail: detail)
-            case .question(let questions):
-                question(questions)
-            case .reply(let question, let choices):
-                reply(question: question, choices: choices)
+        Group {
+            if let item = state.selectedResolved {
+                resolvedView(item)
+            } else if let action = state.selectedRequest {
+                pendingView(action)
+            } else {
+                Text(state.pending.isEmpty ? "Requests from your agents show up here." : "")
+                    .font(Theme.ui(12)).foregroundStyle(Theme.faint)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .padding(roomy ? 14 : 8)
-        .background(RoundedRectangle(cornerRadius: roomy ? 14 : 10, style: .continuous)
-            .fill(Color.orange.opacity(highlight == "a:open" ? 0.18 : 0.08)))
-        .overlay(RoundedRectangle(cornerRadius: roomy ? 14 : 10, style: .continuous).strokeBorder(Color.orange.opacity(0.25)))
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
     }
 
-    private var remaining: String {
-        let seconds = max(0, Int(action.deadline.timeIntervalSince(now)))
-        return seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
-    }
-
-    private var isReply: Bool { if case .reply = action.kind { return true } else { return false } }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Button(isReply ? "Reply in Claude instead" : "Answer in terminal") { state.decide(action.id, .terminal) }
-                .buttonStyle(.plain)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.5))
-                .help(isReply ? "Let the session finish now; reply in the terminal or Claude app"
-                              : "Let Claude ask in the terminal or Claude app instead")
-            Text(isReply ? "· held for \(remaining)" : "· falls back in \(remaining)")
-                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.35))
-        }
-    }
-
-    @State private var replyText = ""
+    // Pending
 
     @ViewBuilder
-    private func reply(question: String, choices: [String]) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "bubble.left.and.text.bubble.right.fill").foregroundStyle(.orange)
-            Text("CLAUDE ASKS").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.orange.opacity(0.9))
-            if let project = state.session(id: action.sessionID)?.project {
-                Text(project).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        Text(question)
-            .font(.system(size: roomy ? 13 : 12, weight: .semibold))
-            .foregroundStyle(.white)
-            .lineLimit(roomy ? 4 : 2)
-        if !choices.isEmpty {
-            HStack(spacing: 6) {
-                ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                    let lit = !roomy && highlight == "a:opt\(index)"
-                    Button { state.decide(action.id, .reply(choice)) } label: {
-                        HStack(spacing: 5) {
-                            if roomy {
-                                Text("\(index + 1)").font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundStyle(index == 0 ? .black.opacity(0.5) : .white.opacity(0.5))
-                            }
-                            Text(choice)
-                        }
-                    }
-                    .buttonStyle(PillButtonStyle(tint: index == 0 ? .orange : .white, prominent: index == 0))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(lit ? 0.9 : 0), lineWidth: 1.5))
-                    .modifier(NumberKey(index: index, enabled: roomy))
-                }
-            }
-        }
-        if roomy {
+    private func pendingView(_ action: PendingAction) -> some View {
+        VStack(alignment: .leading, spacing: roomy ? 12 : 6) {
             HStack(spacing: 8) {
-                TextField("", text: $replyText, prompt: Text("Reply to Claude…").foregroundColor(.white.opacity(0.35)), axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .lineLimit(1...4)
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
-                    .onSubmit(sendReply)
-                Button(action: sendReply) {
-                    HStack(spacing: 5) { Text("Send"); Text("⌘↩").font(.system(size: 9.5, weight: .semibold, design: .rounded)) }
-                }
-                .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
+                Label("Waiting · \(remaining(action)) left", systemImage: symbol(for: action)).foregroundStyle(Theme.amber)
+                Text(origin(action)).foregroundStyle(Theme.faint)
+                Spacer(minLength: 0)
             }
-        } else {
-            Text(choices.isEmpty ? "↩ on this card opens a reply box" : "Or open the reply box to type your own")
-                .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.4))
+            .font(Theme.ui(11))
+            .lineLimit(1)
+            if roomy {
+                content(action)
+                    .padding(18)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.08)))
+                Spacer(minLength: 0)
+            } else {
+                // The notch is short: scroll the request, keep the hints in view.
+                ScrollView { content(action) }.scrollIndicators(.never)
+            }
+            footer(action)
         }
-        footer
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .id(action.id)
     }
 
-    private func sendReply() {
-        let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        state.decide(action.id, .reply(text))
+    private func content(_ action: PendingAction) -> some View {
+        VStack(alignment: .leading, spacing: roomy ? 12 : 6) {
+            heading(action)
+            if roomy, case .question(let questions) = action.kind, questions.count > 1 || questions.contains(where: \.multiSelect) {
+                multiQuestion(action, questions)
+            } else {
+                optionRows(action)
+                if roomy { freeText(action) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func permission(tool: String, summary: String, detail: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-            Text("Allow \(tool)?").font(.system(size: roomy ? 14 : 12, weight: .semibold)).foregroundStyle(.white)
-            if let project = state.session(id: action.sessionID)?.project {
-                Text(project).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            if !roomy {
-                Button("Deny") { state.decide(action.id, .deny("Denied from the notch")) }
-                    .buttonStyle(PillButtonStyle(tint: .white))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(highlight == "a:deny" ? 0.9 : 0), lineWidth: 1.5))
-                Button(highlight == "a:allow" ? "Allow ↩" : "Allow") { state.decide(action.id, .allow) }
-                    .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(highlight == "a:allow" ? 0.9 : 0), lineWidth: 1.5))
-            }
-        }
-        if !roomy, !summary.isEmpty {
-            Text(summary)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.85))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-        }
-        if roomy {
-            // The full request: the command, the edit, or the tool's input.
-            let text = detail.isEmpty ? summary : detail
-            if !text.isEmpty {
-                let code = Text(text)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
+    private func heading(_ action: PendingAction) -> some View {
+        switch action.kind {
+        case .permission(let tool, let summary, let detail):
+            Text("Allow \(tool)?").font(Theme.ui(roomy ? 17 : 14, .semibold)).foregroundStyle(Color.white)
+            let body = roomy ? (detail.isEmpty ? summary : detail) : summary
+            if !body.isEmpty {
+                let code = Text(body)
+                    .font(Theme.code(roomy ? 12 : 11))
+                    .foregroundStyle(Color.white.opacity(0.8))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                 Group {
-                    if text.split(whereSeparator: \.isNewline).count > 8 || text.count > 600 {
+                    if roomy && (body.split(whereSeparator: \.isNewline).count > 8 || body.count > 600) {
                         ScrollView { code }.frame(height: 150)
                     } else {
-                        code.fixedSize(horizontal: false, vertical: true)
+                        code.lineLimit(roomy ? nil : 2).fixedSize(horizontal: false, vertical: roomy)
                     }
                 }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.05)))
+                .padding(roomy ? 10 : 7)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill))
             }
-            HStack(spacing: 8) {
-                footer
-                Spacer()
-                Button { state.decide(action.id, .deny("Denied from the notch")) } label: {
-                    HStack(spacing: 5) { Text("Deny"); KeyCap(text: "⌘⌫") }
-                }
-                .buttonStyle(PillButtonStyle(tint: .white))
-                .keyboardShortcut(.delete, modifiers: .command)
-                Button { state.decide(action.id, .allow) } label: {
-                    HStack(spacing: 5) { Text("Allow"); Text("⌘↩").font(.system(size: 9.5, weight: .semibold, design: .rounded)) }
-                }
-                .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
-                .keyboardShortcut(.return, modifiers: .command)
+        case .question(let questions):
+            if let first = questions.first {
+                Text(first.text).font(Theme.ui(roomy ? 17 : 14, .semibold)).foregroundStyle(Color.white)
+                    .lineLimit(roomy ? 4 : 2)
             }
-        } else {
-            footer
+        case .reply(let question, _):
+            Text(question).font(Theme.ui(roomy ? 17 : 14, .semibold)).foregroundStyle(Color.white)
+                .lineLimit(roomy ? 5 : 2)
         }
     }
 
     @ViewBuilder
-    private func question(_ questions: [Question]) -> some View {
-        let shown = roomy ? questions : Array(questions.prefix(1))
-        ForEach(Array(shown.enumerated()), id: \.element.id) { index, question in
-            VStack(alignment: .leading, spacing: roomy ? 6 : 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: "questionmark.bubble.fill").foregroundStyle(.orange)
-                    if !question.header.isEmpty {
-                        Text(question.header.uppercased())
-                            .font(.system(size: 9.5, weight: .bold)).foregroundStyle(.orange.opacity(0.9))
-                    }
-                    if index == 0, let project = state.session(id: action.sessionID)?.project {
-                        Text(project).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                Text(question.text)
-                    .font(.system(size: roomy ? 13 : 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(roomy ? 4 : 2)
-                options(for: question, numbered: roomy && questions.count == 1)
-                if roomy {
-                    TextField("", text: Binding(get: { others[question.text] ?? "" },
-                                                set: { others[question.text] = $0 }),
-                              prompt: Text("Other answer…").foregroundColor(.white.opacity(0.35)))
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .padding(.horizontal, 8).padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.06)))
-                        .onSubmit { submitIfReady(questions) }
-                }
-            }
-        }
-        HStack(spacing: 8) {
-            footer
-            Spacer()
-            if roomy || questions.count > 1 || questions.contains(where: \.multiSelect) {
-                Button { submitIfReady(questions) } label: {
-                    HStack(spacing: 5) { Text("Submit"); Text("⌘↩").font(.system(size: 9.5, weight: .semibold, design: .rounded)) }
-                }
-                .buttonStyle(PillButtonStyle(tint: .orange, prominent: true))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!isComplete(questions))
-                .opacity(isComplete(questions) ? 1 : 0.4)
-            }
+    private func optionRows(_ action: PendingAction) -> some View {
+        if case .permission = action.kind {
+            permissionButtons(action)
+        } else {
+            choiceRows(action)
         }
     }
 
-    private func options(for question: Question, numbered: Bool) -> some View {
-        let columns = roomy ? [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
-                            : [GridItem(.adaptive(minimum: 110), spacing: 6)]
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
-            ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
-                let selected = selections[question.text]?.contains(option.label) == true
-                    || (!roomy && highlight == "a:opt\(index)")
-                Button { choose(option.label, in: question) } label: {
-                    HStack(alignment: .top, spacing: 6) {
-                        if numbered {
-                            Text("\(index + 1)").font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.5)).frame(width: 12)
-                        } else if question.multiSelect {
-                            Image(systemName: selected ? "checkmark.square.fill" : "square")
-                                .foregroundStyle(selected ? .orange : .white.opacity(0.5))
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(option.label).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+    /// Deny and Allow as native buttons, Allow the default.
+    private func permissionButtons(_ action: PendingAction) -> some View {
+        HStack(spacing: 8) {
+            if roomy { Spacer(minLength: 0) }
+            Button { state.decide(action.id, .deny("Denied from the notch")) } label: {
+                Text("Deny").frame(minWidth: roomy ? 64 : 0, maxWidth: roomy ? nil : .infinity)
+            }
+            .buttonStyle(PillButtonStyle(prominent: false, large: roomy))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.blue.opacity(state.optionCursor == 1 ? 1 : 0), lineWidth: 2).padding(-2))
+            .keyboardShortcut(roomy ? KeyboardShortcut(.delete, modifiers: .command) : nil)
+            .help(roomy ? "Deny (⌘⌫)" : "Deny")
+            Button { state.decide(action.id, .allow) } label: {
+                Text("Allow").frame(minWidth: roomy ? 64 : 0, maxWidth: roomy ? nil : .infinity)
+            }
+            .buttonStyle(PillButtonStyle(prominent: true, large: roomy))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(state.optionCursor == 0 ? 0.85 : 0), lineWidth: 2).padding(-2))
+            .keyboardShortcut(roomy ? KeyboardShortcut(.return, modifiers: .command) : nil)
+            .help(roomy ? "Allow (⌘↩)" : "Allow")
+        }
+    }
+
+    private func choiceRows(_ action: PendingAction) -> some View {
+        // In the drop-down the reply field below replaces "Type a reply…".
+        let options = state.options(for: action).filter { !roomy || $0.decision != nil }
+        // In the short notch, two options sit side by side.
+        let layout = !roomy && options.count <= 2
+            ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: roomy ? 6 : 4))
+        return layout {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                let lit = state.optionCursor == index
+                Button {
+                    if let decision = option.decision { state.decide(action.id, decision) } else { expand(action.sessionID) }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(index + 1)").font(Theme.ui(11, .semibold)).foregroundStyle(Theme.faint).frame(width: 12)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(option.label).foregroundStyle(option.decision == nil ? Theme.dim : Color.white)
                             if roomy, !option.detail.isEmpty {
-                                Text(option.detail).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
+                                Text(option.detail).font(Theme.ui(11)).foregroundStyle(Theme.faint)
                             }
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 8).padding(.vertical, roomy ? 6 : 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(selected ? Color.orange.opacity(0.25) : Color.white.opacity(0.07)))
+                    .font(Theme.ui(13))
+                    .lineLimit(roomy ? 2 : 1)
+                    .padding(.horizontal, 12).padding(.vertical, roomy ? 9 : 5)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(lit ? AnyShapeStyle(Theme.blue.opacity(0.85)) : AnyShapeStyle(Theme.card)))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(lit ? 0 : 0.08)))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .modifier(NumberKey(index: index, enabled: numbered))
+                .modifier(NumberKey(index: index, enabled: roomy))
             }
         }
     }
 
-    private func choose(_ label: String, in question: Question) {
+    @ViewBuilder
+    private func freeText(_ action: PendingAction) -> some View {
+        switch action.kind {
+        case .reply, .question:
+            HStack(spacing: 8) {
+                TextField("", text: $text, prompt: Text(promptText(action)).foregroundColor(Theme.faint), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(Theme.ui(12.5))
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill))
+                    .onSubmit { send(action) }
+                Button { send(action) } label: {
+                    HStack(spacing: 6) { Text(sendLabel(action)); Text("⌘↩").font(Theme.ui(10, .semibold)).opacity(0.7) }
+                }
+                .buttonStyle(PillButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(trimmed.isEmpty)
+                .opacity(trimmed.isEmpty ? 0.4 : 1)
+            }
+        case .permission:
+            EmptyView()
+        }
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func promptText(_ action: PendingAction) -> String {
+        if case .reply = action.kind { return "Reply…" }
+        return "Other answer…"
+    }
+
+    private func sendLabel(_ action: PendingAction) -> String {
+        if case .reply = action.kind { return "Send reply" }
+        return "Send"
+    }
+
+    private func send(_ action: PendingAction) {
+        guard !trimmed.isEmpty else { return }
+        switch action.kind {
+        case .reply: state.decide(action.id, .reply(trimmed))
+        case .question(let questions):
+            if let first = questions.first { state.decide(action.id, .answer([first.text: trimmed])) }
+        case .permission: break
+        }
+    }
+
+    /// Several questions, or one allowing several answers.
+    private func multiQuestion(_ action: PendingAction, _ questions: [Question]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(questions) { question in
+                VStack(alignment: .leading, spacing: 6) {
+                    if question.id != questions.first?.id {
+                        Text(question.text).font(Theme.ui(13, .semibold)).foregroundStyle(Color.white)
+                    }
+                    ForEach(question.options, id: \.label) { option in
+                        let chosen = selections[question.text]?.contains(option.label) == true
+                        Button { toggle(option.label, in: question) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: chosen ? (question.multiSelect ? "checkmark.square.fill" : "largecircle.fill.circle")
+                                                         : (question.multiSelect ? "square" : "circle"))
+                                    .foregroundStyle(chosen ? Theme.blue : Theme.faint)
+                                Text(option.label).foregroundStyle(Color.white)
+                                Spacer(minLength: 0)
+                            }
+                            .font(Theme.ui(12.5))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fill))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button {
+                    var answers: [String: String] = [:]
+                    for question in questions {
+                        let chosen = selections[question.text] ?? []
+                        answers[question.text] = question.options.map(\.label).filter(chosen.contains).joined(separator: ", ")
+                    }
+                    state.decide(action.id, .answer(answers))
+                } label: {
+                    HStack(spacing: 6) { Text("Submit"); Text("⌘↩").font(Theme.ui(10, .semibold)).opacity(0.7) }
+                }
+                .buttonStyle(PillButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!questions.allSatisfy { !(selections[$0.text] ?? []).isEmpty })
+            }
+        }
+    }
+
+    private func toggle(_ label: String, in question: Question) {
         var set = selections[question.text] ?? []
         if question.multiSelect {
             if set.contains(label) { set.remove(label) } else { set.insert(label) }
-            selections[question.text] = set
-            return
+        } else {
+            set = [label]
         }
-        selections[question.text] = [label]
-        // One single-choice question answers straight away, like the terminal.
-        if case .question(let questions) = action.kind, questions.count == 1 { submitIfReady(questions) }
+        selections[question.text] = set
     }
 
-    private func answer(for question: Question) -> String? {
-        let other = (others[question.text] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !other.isEmpty { return other }
-        guard let chosen = selections[question.text], !chosen.isEmpty else { return nil }
-        // Keep the options' order for multi-select answers.
-        return question.options.map(\.label).filter(chosen.contains).joined(separator: ", ")
+    private func footer(_ action: PendingAction) -> some View {
+        let agent = state.session(id: action.sessionID)?.agent ?? action.agent
+        return HStack(spacing: 10) {
+            Text(roomy ? "1–9 to choose  ·  ⌘↩ to send" : "↑↓ to choose  ·  ↩ to submit").foregroundStyle(Theme.faint)
+            Spacer(minLength: 4)
+            Button("Answer in \(agent) instead") { state.decide(action.id, .terminal) }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.dim)
+                .help("Hand this back; \(agent) asks as usual")
+        }
+        .font(Theme.ui(11))
+        .lineLimit(1)
     }
 
-    private func isComplete(_ questions: [Question]) -> Bool {
-        questions.allSatisfy { answer(for: $0) != nil }
+    // Resolved
+
+    private func resolvedView(_ item: ResolvedRequest) -> some View {
+        VStack(alignment: .leading, spacing: roomy ? 12 : 7) {
+            HStack(spacing: 8) {
+                Label(item.delivered ? "Delivered" : "Closed",
+                      systemImage: item.delivered ? "checkmark.circle.fill" : "minus.circle")
+                    .foregroundStyle(item.delivered ? Theme.green : Theme.faint)
+                Text(origin(item.action)).foregroundStyle(Theme.faint)
+            }
+            .font(Theme.ui(11))
+            Text(item.action.title).font(Theme.ui(roomy ? 17 : 14, .semibold)).foregroundStyle(Color.white)
+                .lineLimit(roomy ? 4 : 2)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Dot(color: item.delivered ? Theme.green : Theme.faint)
+                Text(item.note).foregroundStyle(Theme.dim).lineLimit(roomy ? 4 : 2)
+            }
+            .font(Theme.ui(12))
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func submitIfReady(_ questions: [Question]) {
-        guard isComplete(questions) else { return }
-        var answers: [String: String] = [:]
-        for question in questions { answers[question.text] = answer(for: question) }
-        state.decide(action.id, .answer(answers))
+    private func origin(_ action: PendingAction) -> String {
+        let session = state.session(id: action.sessionID)
+        return [session?.agent ?? action.agent, session?.project].compactMap { $0 }.filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    private func remaining(_ action: PendingAction) -> String {
+        let seconds = max(0, Int(action.deadline.timeIntervalSince(now)))
+        return seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
     }
 }
 
-/// 1–9 pick an option in the drop-down panel.
+/// 1–9 pick an option in the drop-down.
 private struct NumberKey: ViewModifier {
     let index: Int
     let enabled: Bool
@@ -1270,146 +1541,197 @@ private struct AgentsTab: View {
     let expand: (String?) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
             header
-            if !state.serverEnabled {
-                banner("pause.circle", "Agents is off. Claude asks in the terminal as usual.")
-            } else if state.serverEnabled, !state.isListening, state.serverStatus != "Starting…" {
-                banner("exclamationmark.triangle.fill", state.serverStatus)
-            }
-            if let action = state.pending.first {
-                ActionCard(state: state, action: action, roomy: false, highlight: state.highlightKey)
-            }
-            if state.sessions.isEmpty {
-                empty
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(state.sessions) { session in row(session).id(session.id) }
-                        }
-                    }
-                    .scrollIndicators(.never)
-                    .onChange(of: state.highlightedSessionID) { _, id in
-                        guard let id else { return }
-                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
+            switch state.mode {
+            case .sessions:
+                if compact { compactSessions } else { table }
+            case .needsInput:
+                if compact {
+                    RequestDetail(state: state, roomy: false, expand: expand)
+                } else {
+                    HStack(alignment: .top, spacing: 12) {
+                        RequestList(state: state).frame(width: 200)
+                        Rectangle().fill(Theme.hairline).frame(width: 1)
+                        RequestDetail(state: state, roomy: false, expand: expand)
                     }
                 }
             }
         }
-        .padding(compact ? 10 : 12)
+        .padding(.horizontal, compact ? 10 : 14)
+        .padding(.vertical, compact ? 8 : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(!state.isAvailable)
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            ClaudeMark(size: 20)
-            Text("Agents").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-            summary
+            Text("Agents").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.white)
+            LiveLabel(state: state)
             Spacer(minLength: 6)
-            Button { expand(nil) } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.down.backward.and.arrow.up.forward").font(.system(size: 10, weight: .bold))
-                    if !compact { Text("Open"); KeyCap(text: "⌘E") }
-                }
+            ModePicker(state: state, compact: compact)
+            Button { expand(state.mode == .sessions ? state.sessionCursor : state.selectedRequest?.sessionID) } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Theme.dim)
+                    .frame(width: 24, height: 24)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.fill))
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(PillButtonStyle())
-            .help("Open the conversation view (⌘E)")
-            Toggle("Agents", isOn: Binding(get: { state.serverEnabled }, set: { state.setServerEnabled($0) }))
-                .toggleStyle(.switch).controlSize(.mini).labelsHidden()
-                .help(state.serverEnabled ? "Stop mirroring Claude sessions" : "Mirror Claude sessions")
+            .buttonStyle(.plain)
+            .help("Expand (⌘E)")
         }
     }
 
-    @ViewBuilder
-    private var summary: some View {
-        let waiting = state.pending.count
-        let working = state.workingCount
-        if waiting > 0 || working > 0 {
-            HStack(spacing: 6) {
-                if waiting > 0 { stat(waiting, "waiting", .orange) }
-                if working > 0 { stat(working, "working", .blue) }
+    // Sessions as a table
+
+    private var table: some View {
+        VStack(spacing: 0) {
+            row(cells: ["Session", "Project", "Agent", "State", "Updated"]) { text, _ in
+                Text(text).font(Theme.ui(11, .semibold)).foregroundStyle(Theme.faint)
             }
-        }
-    }
-
-    private func stat(_ count: Int, _ label: String, _ color: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text("\(count) \(label)").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.75))
-        }
-        .padding(.horizontal, 7).padding(.vertical, 2)
-        .background(Capsule().fill(.white.opacity(0.06)))
-    }
-
-    private func banner(_ symbol: String, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol).foregroundStyle(.orange)
-            Text(text).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
-        }
-        .font(.system(size: 11))
-    }
-
-    private var empty: some View {
-        VStack(spacing: 4) {
-            Image(systemName: "sparkles").font(.system(size: 18, weight: .light)).foregroundStyle(.white.opacity(0.3))
-            Text(state.lastEventAt == nil ? "Waiting for Claude Code" : "No sessions")
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.6))
-            if !compact, state.lastEventAt == nil {
-                Text("Add the hooks from Settings → Extensions → Notch Agents.")
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func highlighted(_ session: AgentSession) -> Bool { state.highlightedSessionID == session.id }
-
-    private func row(_ session: AgentSession) -> some View {
-        Button { expand(session.id) } label: {
-            HStack(spacing: 8) {
-                PhaseDot(phase: state.pending(for: session.id) != nil ? .waiting : session.phase)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(session.displayTitle).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(relativeTime(session.updatedAt)).font(.system(size: 10)).foregroundStyle(.white.opacity(0.4))
+            .padding(.bottom, 6)
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+            if state.sessions.isEmpty {
+                empty
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(state.sessions) { session in sessionRow(session).id(session.id) }
+                        }
                     }
-                    Text("\(session.project) · \(session.lastLine)")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
+                    .scrollIndicators(.never)
+                    .onChange(of: state.sessionCursor) { _, id in
+                        guard let id else { return }
+                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
+                    }
                 }
             }
-            .padding(.horizontal, 8).padding(.vertical, compact ? 4 : 5)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.white.opacity(highlighted(session) ? 0.13 : 0.05)))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.white.opacity(highlighted(session) ? 0.25 : 0)))
+        }
+    }
+
+    private func phase(of session: AgentSession) -> SessionPhase {
+        state.pending(for: session.id) != nil ? .waiting : session.phase
+    }
+
+    private func sessionRow(_ session: AgentSession) -> some View {
+        Button { expand(session.id) } label: {
+            VStack(spacing: 0) {
+                row(cells: [session.displayTitle, session.project, session.agent, "", relativeTime(session.updatedAt)]) { text, column in
+                    if column == 3 {
+                        StateLabel(phase: phase(of: session))
+                    } else if column == 2 {
+                        HStack(spacing: 6) {
+                            AgentAvatar(name: session.agent, size: 16)
+                            Text(session.agent).font(Theme.ui(12)).foregroundStyle(Theme.dim)
+                        }
+                    } else {
+                        Text(text)
+                            .font(Theme.ui(12.5, column == 0 ? .medium : .regular))
+                            .foregroundStyle(column == 0 ? Color.white : Theme.dim)
+                    }
+                }
+                .padding(.vertical, 7)
+                Rectangle().fill(Theme.hairline).frame(height: 1)
+            }
+            .background(state.sessionCursor == session.id ? Theme.fill : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open this conversation (↑↓ to choose, ↩ to open)")
+        .help("Open (↑↓ to choose, ↩ to open)")
+    }
+
+    private func row<Cell: View>(cells: [String], @ViewBuilder cell: @escaping (String, Int) -> Cell) -> some View {
+        HStack(spacing: 10) {
+            cell(cells[0], 0).frame(maxWidth: .infinity, alignment: .leading)
+            cell(cells[1], 1).frame(width: 110, alignment: .leading)
+            cell(cells[2], 2).frame(width: 84, alignment: .leading)
+            cell(cells[3], 3).frame(width: 104, alignment: .leading)
+            cell(cells[4], 4).frame(width: 54, alignment: .trailing)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 6)
+    }
+
+    private var compactSessions: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(state.sessions) { session in
+                    Button { expand(session.id) } label: {
+                        HStack(spacing: 8) {
+                            AgentAvatar(name: session.agent, size: 18)
+                            Text(session.displayTitle).font(Theme.ui(12, .medium)).foregroundStyle(Color.white)
+                            Spacer(minLength: 6)
+                            StateLabel(phase: phase(of: session), size: 11)
+                        }
+                        .lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 6)
+                        .background(state.sessionCursor == session.id ? Theme.fill : Color.clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .scrollIndicators(.never)
+        .overlay { if state.sessions.isEmpty { empty } }
+    }
+
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(state.lastEventAt == nil ? "Waiting for an agent" : "No Sessions")
+                .font(Theme.ui(12)).foregroundStyle(Theme.dim)
+            if !compact, state.lastEventAt == nil {
+                Text("Add the hooks from Settings → Extensions → Notch Agents.")
+                    .font(Theme.ui(11)).foregroundStyle(Theme.faint)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.top, 8).padding(.horizontal, 6)
     }
 }
 
-// MARK: - Drop-down conversation view
+// MARK: - Drop-down view
 
 private struct AgentsExpanded: View {
     @ObservedObject var state: AgentsState
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar.frame(width: 230)
-            Rectangle().fill(.white.opacity(0.07)).frame(width: 1)
-            detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ModePicker(state: state)
+                Spacer()
+                summary
+                LiveLabel(state: state)
+            }
+            HStack(alignment: .top, spacing: 0) {
+                Group {
+                    if state.mode == .sessions { sessionList } else { RequestList(state: state) }
+                }
+                .frame(width: 270)
+                Rectangle().fill(Theme.hairline).frame(width: 1).padding(.horizontal, 14)
+                Group {
+                    if state.mode == .sessions {
+                        sessionDetail
+                    } else {
+                        RequestDetail(state: state, roomy: true) { session in
+                            if let session { state.selectedSessionID = session }
+                            state.setMode(.sessions)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
-            // ↑ and ↓ switch sessions; the panel holds the keyboard while open.
+            // ↑ and ↓ move through the list; the panel holds the keyboard while open.
             Group {
-                Button("Previous session") { state.moveSelection(-1) }.keyboardShortcut(.upArrow, modifiers: [])
-                Button("Next session") { state.moveSelection(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                Button("Previous") { move(-1) }.keyboardShortcut(.upArrow, modifiers: [])
+                Button("Next") { move(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                Button("Sessions") { state.setMode(.sessions) }.keyboardShortcut("1", modifiers: .command)
+                Button("Needs input") { state.setMode(.needsInput) }.keyboardShortcut("2", modifiers: .command)
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -1417,29 +1739,69 @@ private struct AgentsExpanded: View {
         }
     }
 
-    // Sidebar
+    private func move(_ offset: Int) {
+        if state.mode == .sessions {
+            state.moveSelection(offset)
+            return
+        }
+        let ids = state.pending.map(\.id) + state.resolved.map(\.id)
+        guard !ids.isEmpty else { return }
+        let current = state.selectedResolved?.id ?? state.selectedRequest?.id
+        let index = current.flatMap { ids.firstIndex(of: $0) } ?? (offset > 0 ? -1 : ids.count)
+        state.selectedRequestID = ids[min(max(index + offset, 0), ids.count - 1)]
+        state.optionCursor = nil
+    }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Sessions").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
-                Text("↑↓").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.3))
-                Spacer()
-                if state.sessions.contains(where: { $0.phase == .ended }) {
-                    Button("Clear ended") { state.clearEnded() }
-                        .buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.45))
-                }
-            }
-            .padding(.horizontal, 6)
+    @ViewBuilder
+    private var summary: some View {
+        let running = state.workingCount
+        let waiting = state.pending.count
+        HStack(spacing: 10) {
+            if running > 0 { Text("\(running) running").foregroundStyle(Theme.blue) }
+            if waiting > 0 { Text("\(waiting) waiting").foregroundStyle(Theme.amber) }
+        }
+        .font(Theme.ui(11))
+    }
+
+    private func phase(of session: AgentSession) -> SessionPhase {
+        state.pending(for: session.id) != nil ? .waiting : session.phase
+    }
+
+    // Sessions
+
+    private var sessionList: some View {
+        Group {
             if state.sessions.isEmpty {
-                Text("No Claude sessions yet.").font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                    .padding(.horizontal, 6)
-                Spacer()
+                Text("No sessions yet").font(Theme.ui(12)).foregroundStyle(Theme.faint)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 10).padding(.top, 6)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 3) {
-                            ForEach(state.sessions) { session in sidebarRow(session).id(session.id) }
+                        LazyVStack(spacing: 2) {
+                            ForEach(state.sessions) { session in
+                                RequestRow(agent: session.agent,
+                                           title: session.displayTitle, status: phase(of: session).label,
+                                           statusColor: phase(of: session) == .waiting ? Theme.amber
+                                               : phase(of: session) == .working ? Theme.blue : Theme.dim,
+                                           meta: [session.project, relativeTime(session.updatedAt)]
+                                               .joined(separator: " · "),
+                                           selected: state.selectedSession?.id == session.id,
+                                           pulsing: phase(of: session) == .working) {
+                                    state.selectedSessionID = session.id
+                                }
+                                .id(session.id)
+                                .contextMenu {
+                                    Button("Copy Session ID") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(session.id, forType: .string)
+                                    }
+                                    Button("Remove from List") { state.forget(session.id) }
+                                    if state.sessions.contains(where: { $0.phase == .ended }) {
+                                        Button("Clear Ended Sessions") { state.clearEnded() }
+                                    }
+                                }
+                            }
                         }
                     }
                     .scrollIndicators(.never)
@@ -1450,108 +1812,75 @@ private struct AgentsExpanded: View {
                 }
             }
         }
-        .padding(.trailing, 10)
     }
-
-    private func sidebarRow(_ session: AgentSession) -> some View {
-        let selected = state.selectedSession?.id == session.id
-        let waiting = state.pending(for: session.id) != nil
-        return Button { state.selectedSessionID = session.id } label: {
-            HStack(alignment: .top, spacing: 8) {
-                PhaseDot(phase: waiting ? .waiting : session.phase).padding(.top, 5)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.displayTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text("\(waiting ? "Needs you" : session.phase.label) · \(session.project) · \(relativeTime(session.updatedAt))")
-                        .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(selected ? Color.white.opacity(0.1) : Color.clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("Copy Session ID") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(session.id, forType: .string)
-            }
-            Button("Remove from List") { state.forget(session.id) }
-        }
-    }
-
-    // Detail
 
     @ViewBuilder
-    private var detail: some View {
+    private var sessionDetail: some View {
         if let session = state.selectedSession {
             VStack(alignment: .leading, spacing: 10) {
-                detailHeader(session)
-                transcript(session)
-                if let action = state.pending(for: session.id) {
-                    ActionCard(state: state, action: action, roomy: true)
-                        .id(action.id)
-                } else {
-                    footer(session)
+                HStack(alignment: .center, spacing: 12) {
+                    AgentAvatar(name: session.agent, size: 34)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.displayTitle).font(Theme.ui(16, .semibold)).foregroundStyle(Color.white).lineLimit(1)
+                        Text([session.agent, session.host, session.cwd.isEmpty ? nil
+                              : (session.cwd as NSString).abbreviatingWithTildeInPath]
+                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(Theme.ui(11)).foregroundStyle(Theme.faint)
+                            .lineLimit(1).truncationMode(.head)
+                    }
+                    Spacer(minLength: 8)
+                    StateLabel(phase: phase(of: session))
                 }
+                if let action = state.pending(for: session.id) {
+                    Button {
+                        state.selectedRequestID = action.id
+                        state.setMode(.needsInput)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Dot(color: Theme.amber)
+                            Label("Needs input", systemImage: "exclamationmark.circle.fill").foregroundStyle(Theme.amber)
+                            Text(action.title).foregroundStyle(Color.white).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("Answer").foregroundStyle(Theme.blue)
+                        }
+                        .font(Theme.ui(12))
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.amber.opacity(0.1)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Rectangle().fill(Theme.hairline).frame(height: 1)
+                transcript(session)
             }
-            .padding(.leading, 14)
         } else {
-            VStack(spacing: 6) {
-                ClaudeMark(size: 34)
-                Text("Your Claude sessions show up here").font(.system(size: 13, weight: .semibold))
-                Text("Start Claude Code with the Notch Agents hooks installed.")
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func detailHeader(_ session: AgentSession) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.displayTitle).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Text(session.cwd.isEmpty ? session.project : (session.cwd as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.45))
-                    .lineLimit(1).truncationMode(.head)
-            }
-            Spacer()
-            let waiting = state.pending(for: session.id) != nil
-            HStack(spacing: 5) {
-                PhaseDot(phase: waiting ? .waiting : session.phase)
-                Text(waiting ? "Needs you" : session.phase.label).font(.system(size: 11, weight: .medium))
-            }
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(.white.opacity(0.07)))
+            Text("Sessions from your agents show up here.")
+                .font(Theme.ui(12)).foregroundStyle(Theme.faint)
         }
     }
 
     private func transcript(_ session: AgentSession) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if session.timeline.isEmpty {
-                        Text("Messages appear as Claude works.")
-                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.4))
+                        Text("Messages appear as the agent works.").font(Theme.ui(12)).foregroundStyle(Theme.faint)
                     }
-                    ForEach(session.timeline) { item in bubble(item).id(item.id) }
+                    ForEach(session.timeline) { item in line(item).id(item.id) }
                     if let error = session.lastError {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 12)).foregroundStyle(.red)
+                        Label(error, systemImage: "exclamationmark.triangle.fill").font(Theme.ui(12)).foregroundStyle(Theme.red)
                     }
                     if session.phase == .working {
                         HStack(spacing: 6) {
-                            PhaseDot(phase: .working)
-                            Text("Claude is working…").font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+                            Dot(color: Theme.blue, pulsing: true)
+                            Text("Running…").font(Theme.ui(12)).foregroundStyle(Theme.dim)
                         }
-                        .id("working")
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
-                .padding(.trailing, 6)
+                .padding(.trailing, 8)
+                .textSelection(.enabled)
             }
-            .scrollIndicators(.automatic)
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: session.timeline.last?.id) { _, _ in
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1561,65 +1890,49 @@ private struct AgentsExpanded: View {
     }
 
     @ViewBuilder
-    private func bubble(_ item: TimelineItem) -> some View {
+    private func line(_ item: TimelineItem) -> some View {
         switch item.kind {
         case .user:
             HStack {
-                Spacer(minLength: 60)
+                Spacer(minLength: 80)
                 Text(item.text)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.white)
+                    .font(Theme.ui(13))
+                    .foregroundStyle(Color.white)
                     .lineLimit(12)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.12)))
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.14)))
             }
+            .padding(.top, 4)
         case .assistant:
-            HStack(alignment: .top, spacing: 8) {
-                ClaudeMark(size: 16).padding(.top, 1)
-                Text(markdown(item.text))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(markdown(item.text))
+                .font(Theme.ui(13))
+                .foregroundStyle(Color.white.opacity(0.9))
+                .lineSpacing(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .tool:
-            HStack(spacing: 6) {
-                Image(systemName: "wrench.and.screwdriver").font(.system(size: 9))
-                Text(item.text).lineLimit(1).truncationMode(.middle)
+            Label {
+                Text(item.text).font(Theme.code(11)).lineLimit(1).truncationMode(.middle)
+            } icon: {
+                Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
             }
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.5))
-            .padding(.leading, 24)
+            .foregroundStyle(Theme.faint)
         case .decision:
+            let tint = item.text.hasPrefix("You denied") ? Theme.red
+                : item.text.hasPrefix("You") ? Theme.green : Theme.faint
             HStack {
-                Spacer(minLength: 60)
+                Spacer(minLength: 0)
                 Label {
-                    Text(item.text).lineLimit(3).truncationMode(.middle)
+                    Text(item.text).lineLimit(2)
                 } icon: {
-                    Image(systemName: item.text.hasPrefix("You denied") ? "xmark.circle.fill"
-                          : item.text.hasPrefix("You") ? "checkmark.circle.fill" : "arrow.uturn.backward.circle")
+                    Image(systemName: tint == Theme.red ? "xmark.circle.fill"
+                          : tint == Theme.green ? "checkmark.circle.fill" : "arrow.uturn.backward.circle")
+                        .foregroundStyle(tint)
                 }
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(item.text.hasPrefix("You denied") ? Color.red.opacity(0.85)
-                                 : item.text.hasPrefix("You") ? Color.orange : Color.white.opacity(0.5))
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(Capsule().fill(Color.orange.opacity(item.text.hasPrefix("You") ? 0.1 : 0)))
+                .font(Theme.ui(11, .medium))
+                .foregroundStyle(Theme.dim)
+                Spacer(minLength: 0)
             }
         }
-    }
-
-    private func footer(_ session: AgentSession) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "keyboard").foregroundStyle(.white.opacity(0.35))
-            Text(session.phase == .finished
-                 ? "Claude is waiting for your reply. Answer in the terminal or the Claude app."
-                 : "Approvals and Claude's questions appear here.")
-                .foregroundStyle(.white.opacity(0.45))
-            Spacer()
-        }
-        .font(.system(size: 11.5))
-        .padding(.vertical, 4)
     }
 }
 
@@ -1934,7 +2247,8 @@ final class AgentsPlugin {
 
     func snapshot() -> UnsafePointer<CChar>? {
         let activities: [[String: Any]] = state.notices.map { notice in
-            var activity: [String: Any] = ["id": notice.id, "label": "Claude: \(notice.label)", "relevance": notice.relevance]
+            var activity: [String: Any] = ["id": notice.id, "label": "\(notice.label) · \(notice.detail)",
+                                           "relevance": notice.relevance]
             if let expiresAt = notice.expiresAt { activity["expiresAt"] = expiresAt.timeIntervalSince1970 }
             return activity
         }
@@ -1944,7 +2258,9 @@ final class AgentsPlugin {
     func tabSnapshot() -> UnsafePointer<CChar>? {
         encode(["tabs": [["id": "agents", "title": "Agents", "symbol": "sparkles",
                           "presentations": ["regular", "compact", "expanded"],
-                          "shortcuts": [["id": "expand", "key": "e", "modifiers": ["command"], "title": "Open conversations"],
+                          "shortcuts": [["id": "expand", "key": "e", "modifiers": ["command"], "title": "Expand"],
+                                        ["id": "sessions", "key": "1", "modifiers": ["command"], "title": "Sessions"],
+                                        ["id": "input", "key": "2", "modifiers": ["command"], "title": "Needs input"],
                                         ["id": "up", "key": "up", "modifiers": [String](), "title": "Previous session"],
                                         ["id": "down", "key": "down", "modifiers": [String](), "title": "Next session"],
                                         ["id": "open", "key": "return", "modifiers": [String](), "title": "Open session"]]]]])
@@ -1967,7 +2283,7 @@ final class AgentsPlugin {
         guard state.isAvailable, id == "agents" else { return nil }
         switch presentation {
         case .expanded:
-            return NSHostingController(rootView: AgentsExpanded(state: state))
+            return NSHostingController(rootView: AgentsExpanded(state: state).environment(\.colorScheme, .dark))
         case .regular, .compact:
             return NSHostingController(rootView: AgentsTab(state: state, compact: presentation == .compact) { [weak self] session in
                 self?.expand(session: session)
@@ -1989,7 +2305,9 @@ final class AgentsPlugin {
         let testPrefix = "dev.kunalvirwal.notch-agents.test."
         switch name {
         case "wake", "session-active": state.refreshNotices()
-        case "tab.shortcut:agents:expand": expand(session: state.highlightedSessionID)
+        case "tab.shortcut:agents:expand": expand(session: state.sessionCursor)
+        case "tab.shortcut:agents:sessions": state.setMode(.sessions)
+        case "tab.shortcut:agents:input": state.setMode(.needsInput)
         case "tab.shortcut:agents:up": state.moveHighlight(-1)
         case "tab.shortcut:agents:down": state.moveHighlight(1)
         case "tab.shortcut:agents:open":

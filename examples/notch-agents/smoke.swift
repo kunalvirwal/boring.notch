@@ -59,7 +59,7 @@ struct AgentsSmoke {
         // Tabs: regular, compact and the drop-down; ⌘E opens it.
         let tabs = try runtime.tabSnapshot()
         try require(tabs.tabs.first?.supports(.expanded) == true && tabs.tabs.first?.supports(.compact) == true, "tab offers expanded")
-        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E", "↑", "↓", "↩"], "tab declares ⌘E and arrow keys")
+        try require(tabs.tabs.first?.shortcuts.map(\.displayString) == ["⌘E", "⌘1", "⌘2", "↑", "↓", "↩"], "tab declares ⌘E, ⌘1, ⌘2 and arrow keys")
         runtime.send(event: "tab.shortcut:agents:expand")
         try settleRunLoop()
         try require(SmokeLog.commands.contains("tab.expand:agents=1"), "⌘E asks the host to expand")
@@ -103,8 +103,8 @@ struct AgentsSmoke {
         try require(try runtime.activitySnapshot().activities.first(where: { $0.id == "act-" + allowID })?.relevance == .timeSensitive,
                     "needs-you alert is time-sensitive")
         try render(runtime, id: "act-" + allowID, to: renders.appendingPathComponent("2-approve.png"))
-        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("3-tab-approve.png"))
-        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("4-expanded-approve.png"))
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 184), renders.appendingPathComponent("3-tab-approve.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("4-expanded-approve.png"))
         runtime.send(event: test + "decide:\(allowID):allow")
         var result = try finish(process)
         try require(json(result)?["hookSpecificOutput"].flatMap { ($0 as? [String: Any])?["decision"] as? [String: Any] }?["behavior"] as? String == "allow",
@@ -135,8 +135,8 @@ struct AgentsSmoke {
         guard let questionID = waitForPending(runtime) else { throw SmokeFailure.failed("question shows in the notch") }
         print("ok  question shows in the notch")
         try render(runtime, id: "act-" + questionID, to: renders.appendingPathComponent("5-question.png"))
-        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("6-tab-question.png"))
-        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("7-expanded-question.png"))
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 184), renders.appendingPathComponent("6-tab-question.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("7-expanded-question.png"))
         // ↓ reaches the first option and ↩ answers with it, from the notch tab.
         runtime.send(event: "tab.shortcut:agents:down")
         runtime.send(event: "tab.shortcut:agents:open")
@@ -166,16 +166,17 @@ struct AgentsSmoke {
         try require(try runtime.activitySnapshot().activities.first?.expiresAt != nil, "Done alert expires")
         try render(runtime, id: "done-" + session, to: renders.appendingPathComponent("8-done.png"))
 
-        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("12-expanded-decisions.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("12-expanded-decisions.png"))
 
         // Arrow keys move through the sessions; Return opens the highlighted one.
         SmokeLog.commands.removeAll()
+        runtime.send(event: "tab.shortcut:agents:sessions")
         runtime.send(event: "tab.shortcut:agents:down")
         runtime.send(event: "tab.shortcut:agents:open")
         try settleRunLoop()
         try require(SmokeLog.commands.contains("tab.expand:agents=1"), "↓ then ↩ opens the highlighted session")
         try renderTab(runtime, .compact, CGSize(width: 336, height: 132), renders.appendingPathComponent("9-tab-compact.png"))
-        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("10-expanded-done.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("10-expanded-done.png"))
 
         // A turn that ends on a question is held, and a reply from the notch continues it.
         let wrapLine: [String: Any] = ["type": "assistant", "uuid": "w1", "timestamp": "2026-12-17T10:01:00.000Z",
@@ -189,10 +190,10 @@ struct AgentsSmoke {
         process = try startHook(hook, event("Stop", ["last_assistant_message": "Fixed it. Push the fix to GitHub?"]), wait: true)
         guard let replyID = waitForPending(runtime) else { throw SmokeFailure.failed("end-of-turn question shows in the notch") }
         print("ok  end-of-turn question shows in the notch")
-        try require(try runtime.activitySnapshot().activities.first { $0.id == "act-" + replyID }?.label == "Claude: Asks you",
-                    "alert says Claude asks you")
-        try renderTab(runtime, .regular, CGSize(width: 578, height: 154), renders.appendingPathComponent("13-tab-reply.png"))
-        try renderTab(runtime, .expanded, CGSize(width: 792, height: 500), renders.appendingPathComponent("14-expanded-reply.png"))
+        try require(try runtime.activitySnapshot().activities.first { $0.id == "act-" + replyID }?.label
+                        == "Needs input · claude · webapp", "alert names the state, agent and project")
+        try renderTab(runtime, .regular, CGSize(width: 578, height: 184), renders.appendingPathComponent("13-tab-reply.png"))
+        try renderTab(runtime, .expanded, CGSize(width: 836, height: 520), renders.appendingPathComponent("14-expanded-reply.png"))
         runtime.send(event: "tab.shortcut:agents:down")
         runtime.send(event: "tab.shortcut:agents:open")
         result = try finish(process)
@@ -324,7 +325,9 @@ struct AgentsSmoke {
             presentation: presentation, displayID: nil, contentSize: size)) else {
             throw SmokeFailure.failed("\(presentation) tab controller")
         }
-        try capture(tab.view, size: size, to: url)
+        // The drop-down sits on dark frosted glass; approximate it.
+        try capture(tab.view, size: size, to: url,
+                    background: presentation == .expanded ? NSColor(calibratedWhite: 0.11, alpha: 1) : .black)
     }
 
     @MainActor

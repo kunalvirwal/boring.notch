@@ -13,7 +13,7 @@ import Foundation
 import SwiftUI
 
 let shadowPadding: CGFloat = 20
-let openNotchSize: CGSize = .init(width: 640, height: 212)
+let openNotchSize: CGSize = .init(width: 640, height: 236)
 // A detached compact-mode tab strip belongs to this same window, including
 // the hoverable gap. Reserve its space without enlarging the notch itself.
 let windowSize: CGSize = .init(width: openNotchSize.width,

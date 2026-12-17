@@ -5,6 +5,7 @@ Claude Code runs this for each hook event and passes the event as JSON on
 stdin. It reports what the session is doing to the extension on 127.0.0.1.
 
   notch-agents-hook          report the event, in the background
+  --agent NAME               the agent's name shown in the notch (default: claude)
   notch-agents-hook --wait   for PermissionRequest and AskUserQuestion: show
                              the request in the notch and wait for your answer;
                              for Stop: if the turn ended with a question, hold
@@ -19,6 +20,7 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -74,6 +76,17 @@ def post(conn, path, payload, timeout):
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
+
+
+def agent_name():
+    args = sys.argv[1:]
+    if "--agent" in args and args.index("--agent") + 1 < len(args):
+        return args[args.index("--agent") + 1][:40]
+    return "claude"
+
+
+def host_name():
+    return socket.gethostname().split(".")[0][:40]
 
 
 def clip(text, limit=MAX_TEXT):
@@ -230,7 +243,8 @@ def end_of_turn_question(path, last_message):
 
 def report(conn, event):
     name = event.get("hook_event_name", "")
-    payload = {"event": name, "session_id": event.get("session_id"), "cwd": event.get("cwd", "")}
+    payload = {"event": name, "session_id": event.get("session_id"), "cwd": event.get("cwd", ""),
+               "agent": agent_name(), "host": host_name()}
     if event.get("session_title"):
         payload["title"] = event["session_title"]
     if name == "UserPromptSubmit":
@@ -274,6 +288,8 @@ def ask(conn, event):
     else:
         return None
     request["session_id"] = event.get("session_id")
+    request["agent"] = agent_name()
+    request["host"] = host_name()
 
     log("request", name, tool, "session", str(event.get("session_id"))[:8])
     try:
